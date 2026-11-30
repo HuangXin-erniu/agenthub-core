@@ -80,7 +80,7 @@ class LifecycleTests(HubFixture):
         with self.assertRaises(hub.HubError) as raised:
             self.post(self.packet(scope=["legacy"]))
         self.assertEqual(raised.exception.code, "contract.invalid")
-        self.assertIn("未知字段", raised.exception.message)
+        self.assertIn("unknown fields", raised.exception.message)
 
     def test_close_verifies_merge_and_cleans_worktree(self):
         self.decide()

@@ -38,5 +38,10 @@ id_ed25519*
 .venv/
 venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+/build/
+/dist/
+*.egg-info/
 .DS_Store
 ._*

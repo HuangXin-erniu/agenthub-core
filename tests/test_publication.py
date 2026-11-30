@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def load(name, relative):
     spec = importlib.util.spec_from_file_location(name, ROOT / relative)
     module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
     spec.loader.exec_module(module)
     return module
 
@@ -30,10 +31,22 @@ audit = load("publication_audit", "scripts/audit_agenthub.py")
 hub = load("agenthub_runtime", "agent_hub.py")
 
 CORE_COPY = [
-    "agent_hub.py", "scripts/deploy_project.py", "scripts/smoke_project.py",
-    "scripts/check_release.py", "scripts/audit_agenthub.py", "templates/project.example.json",
+    "agent_hub.py",
+    "scripts/deploy_project.py",
+    "scripts/smoke_project.py",
+    "scripts/check_release.py",
+    "scripts/audit_agenthub.py",
+    "templates/project.example.json",
     "CHANGELOG.md",
 ]
+
+
+def _copy_core_tree(dest: Path) -> None:
+    for relative in CORE_COPY:
+        target = dest / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / relative, target)
+    shutil.copytree(ROOT / "src", dest / "src")
 
 
 class PublicationTests(unittest.TestCase):
@@ -47,57 +60,63 @@ class PublicationTests(unittest.TestCase):
             shutil.copyfile(ROOT / "CHANGELOG.md", root / "CHANGELOG.md")
             self.assertEqual(audit.changelog_findings(root, hub.VERSION), [])
             changelog = root / "CHANGELOG.md"
-            changelog.write_text(changelog.read_text(encoding="utf-8").replace(
-                f"## {hub.VERSION} —", "## 0.0.0 —", 1), encoding="utf-8")
+            changelog.write_text(
+                changelog.read_text(encoding="utf-8").replace(f"## {hub.VERSION} —", "## 0.0.0 —", 1),
+                encoding="utf-8",
+            )
             self.assertIn("version:CHANGELOG.md", audit.changelog_findings(root, hub.VERSION))
 
     def test_private_registration_audit_accepts_generic_names_and_legacy_keys(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for relative in CORE_COPY:
-                target = root / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / relative, target)
+            _copy_core_tree(root)
             project = root / "projects" / "audit_project"
             project.mkdir(parents=True)
             for name in ("AGENTS.md", "README.md"):
-                (project / name).write_text("private adapter")
+                (project / name).write_text("private adapter", encoding="utf-8")
             config = {
-                "schema_version": 1, "agenthub_version": hub.VERSION, "project_id": "audit_project",
+                "schema_version": 1,
+                "agenthub_version": hub.VERSION,
+                "project_id": "audit_project",
                 "devices": {"windows": {}},
                 "agents": {"administrator": {"roles": ["administrator"], "devices": ["windows"]}},
-                "state_authority": {"host": "windows", "database": str(root / "private-state.db"),
-                                    "policy": "single_authority_local"},
+                "state_authority": {
+                    "host": "windows",
+                    "database": str(root / "private-state.db"),
+                    "policy": "single_authority_local",
+                },
                 "execution": {"repository": str(root / "repository"), "worktree_root": str(root / "worktrees")},
-                "messaging_transports": [], "lark_workflow": "hard_disabled",
+                "messaging_transports": [],
+                "lark_workflow": "hard_disabled",
                 "task_naming": {
                     "task_pattern": r"TASK-(?P<seq>\d{3})",
-                    "chain_pattern": r"CHN-(?P<seq>\d{4})", "seq_digits": 3,
+                    "chain_pattern": r"CHN-(?P<seq>\d{4})",
+                    "seq_digits": 3,
                     "enum_description": {"PHASE": "ignored"},
                     "phase_domains": {"P00": ["GOV"]},
                     "domain_types": {"GOV": ["FIX"]},
                 },
             }
-            (project / "project.json").write_text(json.dumps(config))
+            (project / "project.json").write_text(json.dumps(config), encoding="utf-8")
             result = audit.audit(root)
             self.assertTrue(result["ok"], result["findings"])
             self.assertEqual(result["projects"], 1)
             (project / ".zcode" / "plans").mkdir(parents=True)
-            (project / ".zcode" / "plans" / "plan.md").write_text("local plan")
+            (project / ".zcode" / "plans" / "plan.md").write_text("local plan", encoding="utf-8")
             (project / "__pycache__").mkdir()
             (project / "__pycache__" / "cache.pyc").write_bytes(b"cache")
             (project / ".DS_Store").write_bytes(b"metadata")
             self.assertTrue(audit.audit(root)["ok"])
-            (project / "unexpected.md").write_text("real mirror")
+            (project / "unexpected.md").write_text("real mirror", encoding="utf-8")
             result = audit.audit(root)
             self.assertFalse(result["ok"])
             self.assertEqual(result["findings"], ["mirror:unexpected:projects/audit_project/unexpected.md"])
             (project / "unexpected.md").unlink()
 
             template_path = root / "templates/project.example.json"
-            template = json.loads(template_path.read_text())
+            template = json.loads(template_path.read_text(encoding="utf-8"))
             template["phase_domains"] = {"P00": ["GOV"]}
-            template_path.write_text(json.dumps(template))
+            template_path.write_text(json.dumps(template), encoding="utf-8")
             findings = audit.audit(root)["findings"]
             self.assertIn("template:legacy-key:phase_domains", findings)
 
@@ -144,8 +163,21 @@ class PublicationTests(unittest.TestCase):
 
     def test_manifest_matches_the_intended_public_surface(self):
         manifest = set(release.load_manifest((ROOT / "release-files.json").read_bytes()))
-        for required in ("agent_hub.py", "docs/SPEC.md", "tests/support.py",
-                         "tests/test_cli.py", "tests/test_migration.py"):
+        for required in (
+            "agent_hub.py",
+            "src/agenthub/__init__.py",
+            "src/agenthub/py.typed",
+            "src/agenthub/schemas/task-contract.v2.schema.json",
+            "docs/SPEC.md",
+            "tests/support.py",
+            "tests/test_cli.py",
+            "tests/test_migration.py",
+            "tests/test_i18n.py",
+            "tests/test_schemas.py",
+            "tests/test_tooling.py",
+            "tests/test_aci_output.py",
+            "tests/test_harness_git.py",
+        ):
             self.assertIn(required, manifest)
         self.assertNotIn("docs/CONTROL_PLANE_OPERATING_STANDARD.md", manifest)
         self.assertNotIn("tests/test_agenthub.py", manifest)
@@ -167,11 +199,11 @@ class PublicationTests(unittest.TestCase):
             git("init", "-b", "main")
             git("config", "user.name", "AgentHub Test")
             git("config", "user.email", "agenthub@example.invalid")
-            (root / "release-files.json").write_text(json.dumps(["release-files.json", "README.md"]))
-            (root / "README.md").write_text("ghp_" + "B" * 36)
+            (root / "release-files.json").write_text(json.dumps(["release-files.json", "README.md"]), encoding="utf-8")
+            (root / "README.md").write_text("ghp_" + "B" * 36, encoding="utf-8")
             git("add", ".")
             git("commit", "-m", "first")
-            (root / "README.md").write_text("safe")
+            (root / "README.md").write_text("safe", encoding="utf-8")
             git("add", ".")
             git("commit", "-m", "clean head")
             self.assertEqual(release.validate_files(release.tree_files(root, "HEAD")), [])
@@ -193,12 +225,12 @@ class WheelTests(HubFixture):
     def test_wheel_installs_and_upgrades_outside_the_checkout(self):
         wheel_dir = Path(os.environ["AGENTHUB_TEST_WHEEL_DIR"]).resolve()
         wheel = wheel_dir / f"agenthub_core-{hub.VERSION}-py3-none-any.whl"
-        metadata_dir = f"agenthub_core-{hub.VERSION}.dist-info/"
         with ZipFile(wheel) as archive:
-            self.assertEqual(set(archive.namelist()), {"agent_hub.py"} | {
-                metadata_dir + name for name in ("METADATA", "WHEEL", "entry_points.txt",
-                                                  "top_level.txt", "RECORD", "licenses/LICENSE")
-            })
+            names = set(archive.namelist())
+            self.assertNotIn("agent_hub.py", names)
+            self.assertIn("agenthub/__init__.py", names)
+            self.assertIn("agenthub/py.typed", names)
+            self.assertIn("agenthub/schemas/task-contract.v2.schema.json", names)
 
         self.decide()
         config_before = self.config.read_bytes()
@@ -209,31 +241,34 @@ class WheelTests(HubFixture):
         agenthub = scripts / ("agenthub.exe" if os.name == "nt" else "agenthub")
 
         def run(*command):
-            result = subprocess.run(command, cwd=self.root, capture_output=True,
-                                    text=True, encoding="utf-8", errors="replace")
+            result = subprocess.run(
+                command, cwd=self.root, capture_output=True, text=True, encoding="utf-8", errors="replace"
+            )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout
 
-        # The prior release predates wheel distribution. Package its actual runtime as a test fixture.
         previous_source = self.root / "previous-source"
         previous_source.mkdir()
-        for name in ("pyproject.toml", "README.md", "LICENSE"):
+        for name in ("README.md", "LICENSE"):
             shutil.copyfile(ROOT / name, previous_source / name)
-        (previous_source / "agent_hub.py").write_bytes(release.git(ROOT, "show", "v2.4.5:agent_hub.py"))
+        (previous_source / "pyproject.toml").write_bytes(release.git(ROOT, "show", "v2.4.6:pyproject.toml"))
+        (previous_source / "agent_hub.py").write_bytes(release.git(ROOT, "show", "v2.4.6:agent_hub.py"))
         previous_dist = self.root / "previous-dist"
         run(sys.executable, "-m", "build", "--wheel", "--outdir", str(previous_dist), str(previous_source))
-        previous_wheel = previous_dist / "agenthub_core-2.4.5-py3-none-any.whl"
+        previous_wheel = previous_dist / "agenthub_core-2.4.6-py3-none-any.whl"
 
         run(sys.executable, "-m", "venv", str(environment))
         install = (str(python), "-m", "pip", "install", "--no-index", "--no-deps")
         run(*install, str(previous_wheel))
-        self.assertEqual(run(str(agenthub), "--version").strip(), "AgentHub 2.4.5")
+        self.assertEqual(run(str(agenthub), "--version").strip(), "AgentHub 2.4.6")
         run(*install, "--upgrade", str(wheel))
         self.assertEqual(run(str(agenthub), "--version").strip(), f"AgentHub {hub.VERSION}")
+        self.assertEqual(run(str(python), "-m", "agenthub", "--version").strip(), f"AgentHub {hub.VERSION}")
+        schema_out = json.loads(run(str(agenthub), "schema", "list"))
+        self.assertEqual(len(schema_out["data"]["schemas"]), 5)
         self.assertEqual(self.config.read_bytes(), config_before)
         self.assertEqual(self.state.read_bytes(), state_before)
-        status = json.loads(run(str(agenthub), "--config", str(self.config), "--device", "authority",
-                                "status", "worker_a"))
+        status = json.loads(run(str(agenthub), "--config", str(self.config), "--device", "authority", "status", "worker_a"))
         self.assertTrue(status["ok"])
         self.assertEqual(status["data"]["project"], "test")
         self.assertEqual(status["data"]["version"], hub.VERSION)

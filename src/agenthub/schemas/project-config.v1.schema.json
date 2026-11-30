@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agenthub.dev/schemas/project-config.v1.schema.json",
+  "title": "AgentHub Project Configuration Schema 1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "project_id",
+    "devices",
+    "agents",
+    "state_authority"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+$"
+    },
+    "locale": {
+      "type": "string",
+      "enum": ["en", "zh-CN"]
+    },
+    "devices": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object"
+      }
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/agent"
+      }
+    },
+    "state_authority": {
+      "type": "object",
+      "required": ["host", "database"],
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "database": {
+          "type": "string",
+          "minLength": 1
+        },
+        "policy": {
+          "type": "string",
+          "const": "single_authority_local"
+        }
+      }
+    },
+    "execution": {
+      "type": "object",
+      "required": ["repository", "worktree_root"],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "worktree_root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "artifact_root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "max_active_tasks_per_executor": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "max_contract_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 65536
+        },
+        "session_policy": {
+          "type": "string",
+          "enum": ["optional", "required"]
+        }
+      }
+    },
+    "remote": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "shell": {
+          "type": "string",
+          "enum": ["posix_sh", "windows_cmd"]
+        },
+        "ssh_host": {
+          "type": "string"
+        },
+        "project_root": {
+          "type": "string"
+        },
+        "launcher": {
+          "type": "string"
+        },
+        "ssh_options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "instructions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "deployment": {
+      "type": "object",
+      "properties": {
+        "adapter": {
+          "type": "string",
+          "enum": ["ssh_atomic_posix", "ssh_atomic_windows"]
+        },
+        "managed_files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["source", "destination"],
+            "properties": {
+              "source": { "type": "string", "minLength": 1 },
+              "destination": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    "task_naming": {
+      "type": "object",
+      "required": ["task_pattern", "chain_pattern", "seq_digits"],
+      "properties": {
+        "task_pattern": { "type": "string", "minLength": 1 },
+        "chain_pattern": { "type": "string", "minLength": 1 },
+        "seq_digits": { "type": "integer", "minimum": 3, "maximum": 6 }
+      }
+    }
+  },
+  "$defs": {
+    "agent": {
+      "type": "object",
+      "required": ["roles", "devices"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": ["administrator", "decider", "executor"]
+          }
+        },
+        "devices": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "max_active_tasks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "self_review": {
+          "type": "string",
+          "enum": ["allow", "forbid"]
+        }
+      }
+    }
+  }
+}

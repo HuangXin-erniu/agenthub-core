@@ -12,11 +12,38 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
 
+[project.optional-dependencies]
+dev = [
+  "ruff>=0.8",
+  "mypy>=1.13",
+]
+
 [project.scripts]
-agenthub = "agent_hub:main"
+agenthub = "agenthub.cli:main"
 
 [tool.setuptools]
-py-modules = ["agent_hub"]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agenthub = ["py.typed"]
+"agenthub.schemas" = ["*.json"]
 
 [tool.setuptools.dynamic]
-version = {attr = "agent_hub.VERSION"}
+version = {attr = "agenthub.VERSION"}
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unused_configs = true
+mypy_path = "src"

@@ -43,7 +43,6 @@ class RoleTests(HubFixture):
 
     def submit_completed(self, task_id: str, agent: str, claimed: dict,
                          session: str | None = None) -> dict:
-        worktree = claimed["task"]["worktree_path"]
         commit = self.commit_work(task_id)
         result = json.dumps({
             "outcome": "completed", "summary": f"done {task_id}", "commit": commit,

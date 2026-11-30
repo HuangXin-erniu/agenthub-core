@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agenthub.dev/schemas/cli-envelope.v1.schema.json",
+  "title": "AgentHub CLI JSON Envelope",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "data"],
+      "properties": {
+        "ok": { "type": "boolean", "const": true },
+        "data": { "type": "object" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "error"],
+      "properties": {
+        "ok": { "type": "boolean", "const": false },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "domain.error",
+                "config.invalid",
+                "identity.unknown",
+                "identity.device",
+                "identity.permission",
+                "task.not_found",
+                "task.state",
+                "task.capacity",
+                "task.session",
+                "contract.invalid",
+                "contract.budget",
+                "dependency.unmet",
+                "path.overlap",
+                "path.boundary",
+                "gate.failed",
+                "artifact.missing",
+                "git.error",
+                "state.corrupt",
+                "state.conflict",
+                "state.migration",
+                "input.invalid",
+                "io.error",
+                "internal.error"
+              ]
+            },
+            "message": { "type": "string", "minLength": 1 },
+            "hint": { "type": "string", "minLength": 1 },
+            "details": { "type": "object" }
+          }
+        }
+      }
+    }
+  ]
+}

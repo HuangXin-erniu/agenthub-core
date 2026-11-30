@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("agenthub_245", ROOT / "agent_hub.py")
+SPEC = importlib.util.spec_from_file_location("agenthub_250", ROOT / "agent_hub.py")
 hub = importlib.util.module_from_spec(SPEC)
-assert SPEC.loader
+assert SPEC is not None and SPEC.loader is not None
+sys.modules[SPEC.name] = hub
 SPEC.loader.exec_module(hub)
 
 

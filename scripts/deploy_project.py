@@ -28,18 +28,24 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[1]
-STAGING_NAME = "staging-v23"
-PREVIOUS_NAME = "staging-v23-previous"
+STAGING_NAME = "staging"
+PREVIOUS_NAME = "staging-previous"
+LEGACY_PREVIOUS_NAME = "staging-v23-previous"
+ACTIVATE_SCRIPT_NAME = "activate.ps1"
 SELF_CHECK_PREFIX = "self-check"
+
+_IGNORED_PKG_PARTS = {"__pycache__"}
+_IGNORED_PKG_SUFFIXES = {".pyc", ".pyo"}
 
 
 def run(command: list[str], capture: bool = False) -> subprocess.CompletedProcess[str] | None:
     if capture:
-        return subprocess.run(command, check=True, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace")
+        return subprocess.run(
+            command, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
     subprocess.run(command, check=True)
     return None
 
@@ -48,22 +54,76 @@ def ps_encoded(script: str) -> str:
     return base64.b64encode(script.encode("utf-16le")).decode("ascii")
 
 
+def _stage_name(index: int, name_hint: str) -> str:
+    sanitized = name_hint.replace("/", "__").replace("\\", "__")
+    return f"{index:02d}-{sanitized}"
+
+
+def _package_files(package_dir: Path) -> list[Path]:
+    files: list[Path] = []
+    for path in sorted(package_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(package_dir)
+        if any(part in _IGNORED_PKG_PARTS for part in rel.parts) or path.suffix in _IGNORED_PKG_SUFFIXES:
+            continue
+        files.append(path)
+    return files
+
+
 def load_entries(project_dir: Path, config: dict) -> list[dict[str, str | Path]]:
     raw_entries = config.get("deployment", {}).get("managed_files")
     if not isinstance(raw_entries, list) or not raw_entries:
         raise SystemExit("project.json deployment.managed_files must be a non-empty list")
     entries: list[dict[str, str | Path]] = []
-    for index, raw in enumerate(raw_entries):
+    package_dir = ROOT / "src" / "agenthub"
+    for raw in raw_entries:
         source = (project_dir / raw["source"]).resolve()
-        if not source.is_relative_to(ROOT) or not source.is_file():
+        if not source.is_relative_to(ROOT):
             raise SystemExit(f"invalid managed source: {source}")
         destination = raw.get("destination")
-        if not isinstance(destination, str) or not destination.strip() or ".." in destination.replace("\\", "/").split("/"):
+        if (
+            not isinstance(destination, str)
+            or not destination.strip()
+            or ".." in destination.replace("\\", "/").split("/")
+        ):
             raise SystemExit(f"invalid managed destination: {destination}")
+
+        if source.is_dir():
+            if not package_dir.is_dir() or source != package_dir.resolve():
+                raise SystemExit(f"unsupported managed directory source: {source}")
+            dest_base = PurePosixPath(destination.replace("\\", "/"))
+            for pkg_file in _package_files(package_dir):
+                rel = pkg_file.relative_to(package_dir).as_posix()
+                dest_rel = (dest_base / rel).as_posix()
+                entries.append({
+                    "stage": _stage_name(len(entries), f"agenthub/{rel}"),
+                    "source": pkg_file,
+                    "destination": dest_rel,
+                    "sha256": hashlib.sha256(pkg_file.read_bytes()).hexdigest(),
+                })
+            continue
+
+        if not source.is_file():
+            raise SystemExit(f"invalid managed source: {source}")
         entries.append({
-            "stage": f"{index:02d}-{source.name}", "source": source,
-            "destination": destination, "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "stage": _stage_name(len(entries), source.name),
+            "source": source,
+            "destination": destination,
+            "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         })
+        # Expand sibling src/agenthub package automatically when deploying the compatibility shim.
+        if source == (ROOT / "agent_hub.py").resolve() and package_dir.is_dir():
+            dest_parent = PurePosixPath(destination.replace("\\", "/")).parent
+            for pkg_file in _package_files(package_dir):
+                rel = pkg_file.relative_to(package_dir).as_posix()
+                dest_rel = (dest_parent / "agenthub" / rel).as_posix()
+                entries.append({
+                    "stage": _stage_name(len(entries), f"agenthub/{rel}"),
+                    "source": pkg_file,
+                    "destination": dest_rel,
+                    "sha256": hashlib.sha256(pkg_file.read_bytes()).hexdigest(),
+                })
     return entries
 
 
@@ -73,17 +133,19 @@ def staging_paths(project_root: str, shell: str) -> tuple[str, str]:
     return base + STAGING_NAME, base + PREVIOUS_NAME
 
 
-def self_check_targets(project_dir: Path, entries: list[dict[str, str | Path]]) -> tuple[str, str]:
-    """The deployed runtime and configuration, identified by their registry sources.
+def legacy_previous_path(project_root: str, shell: str) -> str:
+    separator = "\\" if shell == "windows_cmd" else "/"
+    return project_root + separator + ".agenthub" + separator + LEGACY_PREVIOUS_NAME
 
-    The registration template fixes these two sources (`../../agent_hub.py` and
-    `project.json`), so they can be recognised without a new configuration key. Returns
-    ("", "") when they cannot be found, and the self-check is then reported as skipped.
-    """
+
+def self_check_targets(project_dir: Path, entries: list[dict[str, str | Path]]) -> tuple[str, str]:
+    """The deployed runtime and configuration, identified by their registry sources."""
     runtime = config = ""
     for entry in entries:
         source = Path(str(entry["source"]))
         if source == ROOT / "agent_hub.py":
+            runtime = str(entry["destination"])
+        elif not runtime and source == ROOT / "src" / "agenthub" / "__init__.py":
             runtime = str(entry["destination"])
         elif source.name == "project.json":
             config = str(entry["destination"])
@@ -91,14 +153,12 @@ def self_check_targets(project_dir: Path, entries: list[dict[str, str | Path]]) 
 
 
 def self_check_code(hub_path: str, config_path: str) -> str:
-    """A one-liner that imports the deployed runtime and makes it load the deployed config.
-
-    Importing the module does not touch SQLite: `connect()` is reached only from `run()`,
-    which is guarded by `__main__`. `-B` keeps the check from writing a bytecode cache.
-    """
+    """Import the deployed runtime and verify it can load the deployed config."""
     return (
-        "import importlib.util as u,pathlib as p;"
-        f"h=u.spec_from_file_location('m',{json.dumps(hub_path)});"
+        "import importlib.util as u,pathlib as p,sys as s;"
+        f"hp=p.Path({json.dumps(hub_path)});"
+        "s.path.insert(0,str(hp.parent.parent if hp.name=='__init__.py' else hp.parent));"
+        "h=u.spec_from_file_location('m',str(hp));"
         "m=u.module_from_spec(h);h.loader.exec_module(m);"
         f"c=m.load_config(p.Path({json.dumps(config_path)}));"
         "print('self-check ok',m.VERSION,c['project_id'])"
@@ -106,8 +166,17 @@ def self_check_code(hub_path: str, config_path: str) -> str:
 
 
 # ------------------------------------------------------------------ POSIX builders
-def activation_script(root: str, staging: str, previous: str, entries: list[dict[str, str | Path]],
-                      reset_state: bool, state: str, launcher: str, hub: str, config: str) -> str:
+def activation_script(
+    root: str,
+    staging: str,
+    previous: str,
+    entries: list[dict[str, str | Path]],
+    reset_state: bool,
+    state: str,
+    launcher: str,
+    hub: str,
+    config: str,
+) -> str:
     lines = ["set -eu"]
     launcher_stage = next((str(e["stage"]) for e in entries if str(e["destination"]) == launcher), "")
     lines.extend(
@@ -117,31 +186,33 @@ def activation_script(root: str, staging: str, previous: str, entries: list[dict
     )
     for entry in entries:
         destination = root + "/" + str(entry["destination"])
-        lines.append(f"[ -f {shlex.quote(destination)} ] && "
-                     f"cp -f -- {shlex.quote(destination)} {shlex.quote(previous + '/' + str(entry['stage']))} || true")
+        lines.append(
+            f"[ -f {shlex.quote(destination)} ] && "
+            f"cp -f -- {shlex.quote(destination)} {shlex.quote(previous + '/' + str(entry['stage']))} || true"
+        )
     if reset_state:
         lines.append(f"rm -f -- {shlex.quote(state)} {shlex.quote(state + '-wal')} {shlex.quote(state + '-shm')}")
     if launcher_stage:
-        # Make the staged launcher executable BEFORE it is moved: the remote proxy runs
-        # `./.agenthub/agenthub.sh`, so a launcher that lands 0644 takes every proxied command
-        # down. Fixing it while staged leaves no window at all.
         lines.append(f"chmod 755 -- {shlex.quote(staging + '/' + launcher_stage)}")
+    dest_dirs = sorted({str(PurePosixPath(root) / PurePosixPath(str(e["destination"])).parent) for e in entries})
+    for dest_dir in dest_dirs:
+        lines.append(f"mkdir -p -- {shlex.quote(dest_dir)}")
     lines.extend(
         f"mv -f -- {shlex.quote(staging + '/' + str(e['stage']))} {shlex.quote(root + '/' + str(e['destination']))}"
         for e in entries
     )
     if hub and config:
-        lines.append("PY=\"${AGENTHUB_PYTHON:-python3}\"")
-        lines.append("if command -v \"$PY\" >/dev/null 2>&1; then")
+        lines.append('PY="${AGENTHUB_PYTHON:-python3}"')
+        lines.append('if command -v "$PY" >/dev/null 2>&1; then')
         lines.append(f"  if ! \"$PY\" -B -c {shlex.quote(self_check_code(root + '/' + hub, root + '/' + config))}; then")
         lines.append("    echo 'activation self-check failed; restoring the previous generation' >&2")
         for entry in entries:
-            lines.append(f"    [ -f {shlex.quote(previous + '/' + str(entry['stage']))} ] && "
-                         f"cp -f -- {shlex.quote(previous + '/' + str(entry['stage']))} "
-                         f"{shlex.quote(root + '/' + str(entry['destination']))} || true")
+            lines.append(
+                f"    [ -f {shlex.quote(previous + '/' + str(entry['stage']))} ] && "
+                f"cp -f -- {shlex.quote(previous + '/' + str(entry['stage']))} "
+                f"{shlex.quote(root + '/' + str(entry['destination']))} || true"
+            )
         if launcher:
-            # a plain copy does not carry the mode, and the generation being restored may
-            # itself have been the broken one
             lines.append(f"    chmod 755 -- {shlex.quote(root + '/' + launcher)}")
         lines.append("    exit 1")
         lines.append("  fi")
@@ -159,19 +230,37 @@ def verify_script(root: str, entries: list[dict[str, str | Path]]) -> str:
     return "\n".join(f"sha256sum {shlex.quote(root + '/' + str(e['destination']))}" for e in entries)
 
 
-def rollback_script(root: str, previous: str, entries: list[dict[str, str | Path]],
-                    launcher: str, hub: str, config: str) -> str:
-    lines = ["set -eu", f"test -d {shlex.quote(previous)} || "
-                        "{ echo 'no retained generation to roll back to' >&2; exit 1; }"]
+def rollback_script(
+    root: str,
+    previous: str,
+    entries: list[dict[str, str | Path]],
+    launcher: str,
+    hub: str,
+    config: str,
+    legacy_previous: str | None = None,
+) -> str:
+    lines = ["set -eu"]
+    if legacy_previous:
+        lines.append(
+            f"[ ! -d {shlex.quote(previous)} ] && [ -d {shlex.quote(legacy_previous)} ] && "
+            f"mv -- {shlex.quote(legacy_previous)} {shlex.quote(previous)} || true"
+        )
+    lines.append(
+        f"test -d {shlex.quote(previous)} || "
+        "{ echo 'no retained generation to roll back to' >&2; exit 1; }"
+    )
     for entry in entries:
-        stage = shlex.quote(previous + '/' + str(entry["stage"]))
+        stage = shlex.quote(previous + "/" + str(entry["stage"]))
         destination = shlex.quote(root + "/" + str(entry["destination"]))
-        lines.append(f"if [ -f {stage} ]; then cp -f -- {stage} {destination}; echo 'restored {entry['destination']}'; fi")
+        lines.append(
+            f"if [ -f {stage} ]; then mkdir -p -- {shlex.quote(str(PurePosixPath(root) / PurePosixPath(str(entry['destination'])).parent))}; "
+            f"cp -f -- {stage} {destination}; echo 'restored {entry['destination']}'; fi"
+        )
     if launcher:
         lines.append(f"chmod 755 -- {shlex.quote(root + '/' + launcher)}")
     if hub and config:
-        lines.append("PY=\"${AGENTHUB_PYTHON:-python3}\"")
-        lines.append("if command -v \"$PY\" >/dev/null 2>&1; then")
+        lines.append('PY="${AGENTHUB_PYTHON:-python3}"')
+        lines.append('if command -v "$PY" >/dev/null 2>&1; then')
         lines.append(f"  \"$PY\" -B -c {shlex.quote(self_check_code(root + '/' + hub, root + '/' + config))}")
         lines.append("else")
         lines.append(f"  echo '{SELF_CHECK_PREFIX} skipped: no python interpreter on PATH' >&2")
@@ -181,17 +270,21 @@ def rollback_script(root: str, previous: str, entries: list[dict[str, str | Path
 
 # ---------------------------------------------------------------- Windows builders
 def ps_quote(code: str) -> str:
-    """Escape Python source for embedding in a PowerShell double-quoted string.
-
-    Inside double quotes PowerShell treats a doubled quote as one literal quote, so the
-    embedded `"` of the JSON-encoded paths survives; the single quotes in the code do not
-    need escaping there.
-    """
+    """Escape Python source for embedding in a PowerShell double-quoted string."""
     return code.replace('"', '""')
 
 
-def activation_script_windows(root: str, staging: str, previous: str, entries: list[dict[str, str | Path]],
-                              reset_state: bool, state: str, launcher: str, hub: str, config: str) -> str:
+def activation_script_windows(
+    root: str,
+    staging: str,
+    previous: str,
+    entries: list[dict[str, str | Path]],
+    reset_state: bool,
+    state: str,
+    launcher: str,
+    hub: str,
+    config: str,
+) -> str:
     lines = [
         "$ErrorActionPreference='Stop'",
         "$ProgressPreference='SilentlyContinue'",
@@ -205,24 +298,32 @@ def activation_script_windows(root: str, staging: str, previous: str, entries: l
     )
     for entry in entries:
         destination = str(PureWindowsPath(root) / PureWindowsPath(str(entry["destination"])))
-        lines.append(f"if(Test-Path -LiteralPath '{destination}') "
-                     f"{{ Copy-Item -Force -LiteralPath '{destination}' -Destination (Join-Path $previous '{entry['stage']}') }}")
+        lines.append(
+            f"if(Test-Path -LiteralPath '{destination}') "
+            f"{{ Copy-Item -Force -LiteralPath '{destination}' -Destination (Join-Path $previous '{entry['stage']}') }}"
+        )
     if reset_state:
         lines.append(f"Remove-Item -Force -ErrorAction SilentlyContinue '{state}*'")
+    dest_dirs = sorted({str((PureWindowsPath(root) / PureWindowsPath(str(e["destination"]))).parent) for e in entries})
+    for dest_dir in dest_dirs:
+        lines.append(f"New-Item -ItemType Directory -Force -Path '{dest_dir}' | Out-Null")
     lines.extend(
         f"Move-Item -Force (Join-Path $staging '{e['stage']}') "
         f"'{PureWindowsPath(root) / PureWindowsPath(str(e['destination']))}'"
         for e in entries
     )
     if hub and config:
-        # native commands do not raise, so the exit code is inspected explicitly
-        lines.append(f"& python -B -c \"{ps_quote(self_check_code(str(PureWindowsPath(root) / PureWindowsPath(hub)), str(PureWindowsPath(root) / PureWindowsPath(config))))}\"")
+        hub_win = str(PureWindowsPath(root) / PureWindowsPath(hub))
+        cfg_win = str(PureWindowsPath(root) / PureWindowsPath(config))
+        lines.append(f"& python -B -c \"{ps_quote(self_check_code(hub_win, cfg_win))}\"")
         lines.append("if($LASTEXITCODE -ne 0) {")
         lines.append("  Write-Output 'activation self-check failed; restoring the previous generation'")
         for entry in entries:
             destination = str(PureWindowsPath(root) / PureWindowsPath(str(entry["destination"])))
-            lines.append(f"  if(Test-Path -LiteralPath (Join-Path $previous '{entry['stage']}')) "
-                         f"{{ Copy-Item -Force (Join-Path $previous '{entry['stage']}') '{destination}' }}")
+            lines.append(
+                f"  if(Test-Path -LiteralPath (Join-Path $previous '{entry['stage']}')) "
+                f"{{ Copy-Item -Force (Join-Path $previous '{entry['stage']}') '{destination}' }}"
+            )
         lines.append("  exit 1")
         lines.append("}")
     else:
@@ -245,17 +346,37 @@ def verify_script_windows(root: str, entries: list[dict[str, str | Path]]) -> st
     return "\n".join(lines)
 
 
-def rollback_script_windows(root: str, previous: str, entries: list[dict[str, str | Path]],
-                            launcher: str, hub: str, config: str) -> str:
-    lines = ["$ErrorActionPreference='Stop'", f"$previous='{previous}'",
-             f"if(-not (Test-Path -LiteralPath $previous)) {{ Write-Error 'no retained generation to roll back to'; exit 1 }}"]
+def rollback_script_windows(
+    root: str,
+    previous: str,
+    entries: list[dict[str, str | Path]],
+    launcher: str,
+    hub: str,
+    config: str,
+    legacy_previous: str | None = None,
+) -> str:
+    lines = ["$ErrorActionPreference='Stop'", f"$previous='{previous}'"]
+    if legacy_previous:
+        lines.append(
+            f"if((-not (Test-Path -LiteralPath $previous)) -and (Test-Path -LiteralPath '{legacy_previous}')) "
+            f"{{ Move-Item -Force '{legacy_previous}' $previous }}"
+        )
+    lines.append(
+        "if(-not (Test-Path -LiteralPath $previous)) { Write-Error 'no retained generation to roll back to'; exit 1 }"
+    )
     for entry in entries:
         destination = str(PureWindowsPath(root) / PureWindowsPath(str(entry["destination"])))
-        lines.append(f"if(Test-Path -LiteralPath (Join-Path $previous '{entry['stage']}')) "
-                     f"{{ Copy-Item -Force (Join-Path $previous '{entry['stage']}') '{destination}'; "
-                     f"Write-Output 'restored {entry['destination']}' }}")
+        dest_dir = str(PureWindowsPath(destination).parent)
+        lines.append(
+            f"if(Test-Path -LiteralPath (Join-Path $previous '{entry['stage']}')) "
+            f"{{ New-Item -ItemType Directory -Force -Path '{dest_dir}' | Out-Null; "
+            f"Copy-Item -Force (Join-Path $previous '{entry['stage']}') '{destination}'; "
+            f"Write-Output 'restored {entry['destination']}' }}"
+        )
     if hub and config:
-        lines.append(f"& python -B -c \"{ps_quote(self_check_code(str(PureWindowsPath(root) / PureWindowsPath(hub)), str(PureWindowsPath(root) / PureWindowsPath(config))))}\"")
+        hub_win = str(PureWindowsPath(root) / PureWindowsPath(hub))
+        cfg_win = str(PureWindowsPath(root) / PureWindowsPath(config))
+        lines.append(f"& python -B -c \"{ps_quote(self_check_code(hub_win, cfg_win))}\"")
         lines.append("if($LASTEXITCODE -ne 0) { Write-Error 'the restored generation did not pass its self-check'; exit 1 }")
     return "\n".join(lines)
 
@@ -269,51 +390,56 @@ def report_self_check(output: str) -> str:
 
 
 def enforce_idle(inflight: list[dict[str, object]] | None, require_idle: bool) -> str:
-    """Decide what an in-flight task means for this deployment.
-
-    Deployment never touches the state database and a task continues across it — measured
-    across a real version boundary — so the default is to say what is running and proceed.
-    `--require-idle` turns that into a refusal for operators who want the gate.
-    """
     if not inflight:
         return ""
     summary = ", ".join(f"{item['task_id']}({item['status']})" for item in inflight)
     if require_idle:
-        raise SystemExit(f"{len(inflight)} task(s) are not finished: {summary}; "
-                         "finish them or drop --require-idle")
+        raise SystemExit(
+            f"{len(inflight)} task(s) are not finished: {summary}; finish them or drop --require-idle"
+        )
     return summary
 
 
 def report_failure(verb: str, project: str, exc: subprocess.CalledProcessError) -> int:
-    """Surface what the authority said. A failed activation has already reverted the files and
-    echoed why; a traceback would hide exactly the lines that matter."""
-    print(json.dumps({
-        verb: False, "project": project,
-        "stdout": (exc.stdout or "").strip(), "stderr": (exc.stderr or "").strip(),
-    }, ensure_ascii=False, indent=2), file=sys.stderr)
+    print(
+        json.dumps(
+            {
+                verb: False,
+                "project": project,
+                "stdout": (exc.stdout or "").strip(),
+                "stderr": (exc.stderr or "").strip(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        file=sys.stderr,
+    )
     return 1
 
 
 def active_tasks(host: str, state: str) -> tuple[list[dict[str, object]] | None, str]:
-    """Read-only view of non-terminal tasks, so an operator knows what is in flight.
-
-    Deployment does not touch the state database; this only opens it read-only to report.
-    """
+    """Read-only view of non-terminal tasks, so an operator knows what is in flight."""
     query = (
         "import json,sqlite3;"
         f"c=sqlite3.connect({json.dumps('file:' + state + '?mode=ro')},uri=True);"
         "print(json.dumps([{'task_id':r[0],'status':r[1],'assignee':r[2],'claimed_by':r[3]}"
-        " for r in c.execute(\"SELECT task_id,status,assignee,claimed_by FROM tasks "
+        ' for r in c.execute("SELECT task_id,status,assignee,claimed_by FROM tasks '
         "WHERE status NOT IN ('closed','cancelled')\")]))"
     )
     script = (
         f"if [ ! -f {shlex.quote(state)} ]; then echo '[]'; exit 0; fi\n"
-        "PY=\"${AGENTHUB_PYTHON:-python3}\"\n"
-        "command -v \"$PY\" >/dev/null 2>&1 || { echo '[]'; exit 0; }\n"
-        f"\"$PY\" -B -c {shlex.quote(query)}"
+        'PY="${AGENTHUB_PYTHON:-python3}"\n'
+        'command -v "$PY" >/dev/null 2>&1 || { echo \'[]\'; exit 0; }\n'
+        f'"$PY" -B -c {shlex.quote(query)}'
     )
-    result = subprocess.run(["ssh", host, "sh", "-c", shlex.quote(script)],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    result = subprocess.run(
+        ["ssh", host, "sh", "-c", shlex.quote(script)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if result.returncode:
         return None, (result.stderr.strip() or "state could not be read")
     try:
@@ -325,12 +451,25 @@ def active_tasks(host: str, state: str) -> tuple[list[dict[str, object]] | None,
     return parsed, ""
 
 
-def deploy_posix(host: str, root: str, staging: str, previous: str, entries: list[dict[str, str | Path]],
-                 reset_state: bool, state: str, launcher: str, hub: str, config: str) -> str:
-    directories = sorted({str(Path(root) / Path(str(e["destination"])).parent) for e in entries})
-    prepare = ("set -eu; "
-               + f"rm -rf -- {shlex.quote(staging)} {shlex.quote(previous)}; "
-               + "mkdir -p -- " + " ".join(shlex.quote(value) for value in [staging, previous, *directories]))
+def deploy_posix(
+    host: str,
+    root: str,
+    staging: str,
+    previous: str,
+    entries: list[dict[str, str | Path]],
+    reset_state: bool,
+    state: str,
+    launcher: str,
+    hub: str,
+    config: str,
+) -> str:
+    directories = sorted({str(PurePosixPath(root) / PurePosixPath(str(e["destination"])).parent) for e in entries})
+    prepare = (
+        "set -eu; "
+        + f"rm -rf -- {shlex.quote(staging)} {shlex.quote(previous)}; "
+        + "mkdir -p -- "
+        + " ".join(shlex.quote(value) for value in [staging, previous, *directories])
+    )
     run(["ssh", host, "sh", "-c", shlex.quote(prepare)])
     for entry in entries:
         run(["scp", str(entry["source"]), f"{host}:{staging}/{entry['stage']}"])
@@ -339,14 +478,24 @@ def deploy_posix(host: str, root: str, staging: str, previous: str, entries: lis
     return result.stdout if result else ""
 
 
-def deploy_windows(host: str, root: str, staging: str, previous: str, entries: list[dict[str, str | Path]],
-                   reset_state: bool, state: str, launcher: str, hub: str, config: str, local: bool) -> str:
-    directories = sorted({str(PureWindowsPath(root) / PureWindowsPath(str(e["destination"])).parent) for e in entries})
+def deploy_windows(
+    host: str,
+    root: str,
+    staging: str,
+    previous: str,
+    entries: list[dict[str, str | Path]],
+    reset_state: bool,
+    state: str,
+    launcher: str,
+    hub: str,
+    config: str,
+    local: bool,
+) -> str:
+    directories = sorted({str((PureWindowsPath(root) / PureWindowsPath(str(e["destination"]))).parent) for e in entries})
     prepare = (
         "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
         f"Remove-Item -Recurse -Force -ErrorAction SilentlyContinue '{staging}','{previous}'; "
-        + "; ".join(f"New-Item -ItemType Directory -Force -Path '{value}' | Out-Null"
-                    for value in [staging, previous, *directories])
+        + "; ".join(f"New-Item -ItemType Directory -Force -Path '{value}' | Out-Null" for value in [staging, previous, *directories])
     )
     if local:
         run(["powershell", "-NoProfile", "-EncodedCommand", ps_encoded(prepare)])
@@ -358,9 +507,9 @@ def deploy_windows(host: str, root: str, staging: str, previous: str, entries: l
         else:
             run(["scp", str(entry["source"]), f"{host}:{staging.replace(chr(92), '/')}/{entry['stage']}"])
     activate = activation_script_windows(root, staging, previous, entries, reset_state, state, launcher, hub, config)
-    remote_script = root + "\\.agenthub\\activate-v23.ps1"
+    remote_script = root + "\\.agenthub\\" + ACTIVATE_SCRIPT_NAME
     with tempfile.TemporaryDirectory(prefix="agenthub-deploy-") as temp:
-        local_script = Path(temp) / "activate-v23.ps1"
+        local_script = Path(temp) / ACTIVATE_SCRIPT_NAME
         local_script.write_text(activate, encoding="utf-8-sig")
         if local:
             shutil.copy2(local_script, PureWindowsPath(remote_script))
@@ -377,8 +526,14 @@ def deploy_windows(host: str, root: str, staging: str, previous: str, entries: l
 
 
 def verify_posix(host: str, root: str, entries: list[dict[str, str | Path]]) -> list[dict[str, object]]:
-    result = subprocess.run(["ssh", host, "sh", "-c", shlex.quote(verify_script(root, entries))],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    result = subprocess.run(
+        ["ssh", host, "sh", "-c", shlex.quote(verify_script(root, entries))],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     deployed_by_path: dict[str, str] = {}
     for line in result.stdout.splitlines():
         fields = line.split()
@@ -388,17 +543,19 @@ def verify_posix(host: str, root: str, entries: list[dict[str, str | Path]]) -> 
     for entry in entries:
         expected = str(entry["sha256"])
         deployed = deployed_by_path.get(root + "/" + str(entry["destination"]))
-        report.append({"destination": str(entry["destination"]), "registry": expected,
-                       "deployed": deployed, "match": deployed == expected})
+        report.append({
+            "destination": str(entry["destination"]),
+            "registry": expected,
+            "deployed": deployed,
+            "match": deployed == expected,
+        })
     return report
 
 
 def verify_windows(host: str, root: str, entries: list[dict[str, str | Path]], local: bool) -> list[dict[str, object]]:
-    """Windows counterpart of verify_posix. Not exercised against a real authority here."""
     encoded = ps_encoded(verify_script_windows(root, entries))
     command = ["powershell", "-NoProfile", "-EncodedCommand", encoded]
-    result = (run(command, capture=True) if local
-              else run(["ssh", host, *command], capture=True))
+    result = run(command, capture=True) if local else run(["ssh", host, *command], capture=True)
     deployed: dict[str, str] = {}
     for line in (result.stdout if result else "").splitlines():
         fields = line.rsplit(" ", 1)
@@ -408,13 +565,16 @@ def verify_windows(host: str, root: str, entries: list[dict[str, str | Path]], l
     for entry in entries:
         expected = str(entry["sha256"])
         found = deployed.get(str(entry["destination"]))
-        report.append({"destination": str(entry["destination"]), "registry": expected,
-                       "deployed": found, "match": found == expected})
+        report.append({
+            "destination": str(entry["destination"]),
+            "registry": expected,
+            "deployed": found,
+            "match": found == expected,
+        })
     return report
 
 
 def is_local_windows_target(host: str) -> bool:
-    """Use local file operations when a Windows authority invokes its own adapter."""
     return os.name == "nt" and host.casefold() in {"windows", "localhost", "127.0.0.1", "::1"}
 
 
@@ -444,6 +604,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"deployment.adapter must be {expected_adapter}")
     entries = load_entries(project_dir, config)
     staging, previous = staging_paths(project_root, shell)
+    legacy_prev = legacy_previous_path(project_root, shell)
     state = config["state_authority"]["database"]
     launcher = str(remote.get("launcher", ""))
     hub, deployed_config = self_check_targets(project_dir, entries)
@@ -451,59 +612,140 @@ def main(argv: list[str] | None = None) -> int:
     inflight, state_note = active_tasks(host, state)
 
     if args.verify:
-        report = (verify_posix(host, project_root, entries) if shell == "posix_sh"
-                  else verify_windows(host, project_root, entries, local_windows))
+        report = (
+            verify_posix(host, project_root, entries)
+            if shell == "posix_sh"
+            else verify_windows(host, project_root, entries, local_windows)
+        )
         ok = all(item["match"] for item in report)
-        print(json.dumps({"verify": True, "ok": ok, "project": args.project, "host": host,
-                          "files": report, "active_tasks": inflight, "state_note": state_note},
-                         ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {
+                    "verify": True,
+                    "ok": ok,
+                    "project": args.project,
+                    "host": host,
+                    "files": report,
+                    "active_tasks": inflight,
+                    "state_note": state_note,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0 if ok else 1
     if args.dry_run:
-        print(json.dumps({
-            "dry_run": True, "project": args.project, "host": host, "shell": shell,
-            "files": [{"source": str(e["source"]), "destination": e["destination"], "sha256": e["sha256"]} for e in entries],
-            "self_check_targets": {"runtime": hub, "config": deployed_config, "launcher": launcher},
-            "active_tasks": inflight, "state_note": state_note,
-        }, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "project": args.project,
+                    "host": host,
+                    "shell": shell,
+                    "files": [
+                        {"source": str(e["source"]), "destination": e["destination"], "sha256": e["sha256"]}
+                        for e in entries
+                    ],
+                    "self_check_targets": {"runtime": hub, "config": deployed_config, "launcher": launcher},
+                    "active_tasks": inflight,
+                    "state_note": state_note,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
     inflight_summary = enforce_idle(inflight, args.require_idle)
     if inflight_summary:
-        print(json.dumps({"warning": "tasks are in flight; a deployment never touches the state "
-                                      "database and these tasks continue across it",
-                          "active_tasks": inflight}, ensure_ascii=False), flush=True)
+        print(
+            json.dumps(
+                {
+                    "warning": "tasks are in flight; a deployment never touches the state database and these tasks continue across it",
+                    "active_tasks": inflight,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
 
     if args.rollback:
         try:
             if shell == "posix_sh":
-                script = rollback_script(project_root, previous, entries, launcher, hub, deployed_config)
+                script = rollback_script(
+                    project_root, previous, entries, launcher, hub, deployed_config, legacy_previous=legacy_prev
+                )
                 result = run(["ssh", host, "sh", "-c", shlex.quote(script)], capture=True)
             else:
-                script = rollback_script_windows(project_root, previous, entries, launcher, hub, deployed_config)
+                script = rollback_script_windows(
+                    project_root, previous, entries, launcher, hub, deployed_config, legacy_previous=legacy_prev
+                )
                 command = ["powershell", "-NoProfile", "-EncodedCommand", ps_encoded(script)]
                 result = run(command, capture=True) if local_windows else run(["ssh", host, *command], capture=True)
         except subprocess.CalledProcessError as exc:
             return report_failure("rolled_back", args.project, exc)
         output = result.stdout if result else ""
-        print(json.dumps({"rolled_back": True, "project": args.project, "host": host,
-                          "restored": [line.split(" ", 1)[1] for line in output.splitlines()
-                                       if line.startswith("restored ")],
-                          "self_check": report_self_check(output)}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {
+                    "rolled_back": True,
+                    "project": args.project,
+                    "host": host,
+                    "restored": [
+                        line.split(" ", 1)[1] for line in output.splitlines() if line.startswith("restored ")
+                    ],
+                    "self_check": report_self_check(output),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
 
     try:
         if shell == "windows_cmd":
-            output = deploy_windows(host, project_root, staging, previous, entries, args.reset_state,
-                                    state, launcher, hub, deployed_config, local_windows)
+            output = deploy_windows(
+                host,
+                project_root,
+                staging,
+                previous,
+                entries,
+                args.reset_state,
+                state,
+                launcher,
+                hub,
+                deployed_config,
+                local_windows,
+            )
         else:
-            output = deploy_posix(host, project_root, staging, previous, entries, args.reset_state,
-                                  state, launcher, hub, deployed_config)
+            output = deploy_posix(
+                host,
+                project_root,
+                staging,
+                previous,
+                entries,
+                args.reset_state,
+                state,
+                launcher,
+                hub,
+                deployed_config,
+            )
     except subprocess.CalledProcessError as exc:
         return report_failure("deployed", args.project, exc)
-    print(json.dumps({
-        "deployed": True, "project": args.project, "host": host, "shell": shell,
-        "files": [{"destination": e["destination"], "sha256": e["sha256"]} for e in entries],
-        "previous_generation": previous, "self_check": report_self_check(output),
-    }, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "deployed": True,
+                "project": args.project,
+                "host": host,
+                "shell": shell,
+                "files": [{"destination": e["destination"], "sha256": e["sha256"]} for e in entries],
+                "previous_generation": previous,
+                "self_check": report_self_check(output),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 

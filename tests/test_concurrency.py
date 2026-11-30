@@ -25,7 +25,7 @@ class ConcurrencyTests(HubFixture):
         with self.assertRaises(hub.HubError) as raised:
             self.claim("T-2")
         self.assertEqual(raised.exception.code, "task.capacity")
-        self.assertIn("并发上限 1", raised.exception.message)
+        self.assertIn("concurrency limit 1", raised.exception.message)
 
     def test_multiple_tasks_per_executor_run_independently(self):
         self.configure(max_active_tasks_per_executor=2)
@@ -61,7 +61,7 @@ class ConcurrencyTests(HubFixture):
         with self.assertRaises(hub.HubError) as raised:
             self.claim("T-3")
         self.assertEqual(raised.exception.code, "task.capacity")
-        self.assertIn("并发上限 2", raised.exception.message)
+        self.assertIn("concurrency limit 2", raised.exception.message)
         self.call("--device", "authority", "release", "worker_a", "T-1", "--reason", "window restarted")
         released = self.call("--device", "authority", "show", "worker_a", "T-1")
         self.assertEqual(released["task"]["status"], "ready")
@@ -145,7 +145,7 @@ class ConcurrencyTests(HubFixture):
         with self.assertRaises(hub.HubError) as raised:
             self.claim("T-B2", "worker_b")
         self.assertEqual(raised.exception.code, "task.capacity")
-        self.assertIn("并发上限 1", raised.exception.message)
+        self.assertIn("concurrency limit 1", raised.exception.message)
 
     def test_invalid_concurrency_configuration_is_rejected(self):
         cases = [
@@ -153,7 +153,7 @@ class ConcurrencyTests(HubFixture):
             ({"concurrency": "multiple_tasks_per_executor", "max_active_tasks_per_executor": None}, "max_active_tasks_per_executor"),
             ({"concurrency": "multiple_tasks_per_executor", "max_active_tasks_per_executor": 0},
              "max_active_tasks_per_executor"),
-            ({"concurrency": "one_active_task_per_executor", "max_active_tasks_per_executor": 4}, "只能为 1"),
+            ({"concurrency": "one_active_task_per_executor", "max_active_tasks_per_executor": 4}, "equal 1"),
             ({"isolation": "shared_worktree"}, "isolation"),
         ]
         for changes, message in cases:

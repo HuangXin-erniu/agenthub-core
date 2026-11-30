@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agenthub.dev/schemas/submission.v1.schema.json",
+  "title": "AgentHub Task Submission Payload",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["outcome", "summary", "commit", "tests", "evidence"],
+      "properties": {
+        "outcome": { "type": "string", "const": "completed" },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "commit": { "type": "string", "pattern": "^[0-9a-fA-F]{7,64}$" },
+        "tests": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "evidence": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "gate_results": {
+          "type": "object",
+          "additionalProperties": { "type": "number" }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["outcome", "summary", "blocker", "decision_needed"],
+      "properties": {
+        "outcome": { "type": "string", "const": "blocked" },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "blocker": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "decision_needed": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "gate_results": {
+          "type": "object",
+          "additionalProperties": { "type": "number" }
+        }
+      }
+    }
+  ]
+}

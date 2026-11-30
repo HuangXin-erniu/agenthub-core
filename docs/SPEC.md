@@ -25,9 +25,11 @@ Roles are additive. An Agent may hold `executor`, `decider` and `administrator`.
 
 | Role | Capabilities |
 | --- | --- |
-| `administrator` | `post`, `review`, `close`, `cancel`, `supersede`, `prune`, `release`, `handoff`, `heartbeat`, `show`, `status`, `context`, `decision`, `audit` |
-| `decider` | `post`, `review`, `show`, `status`, `context`, `decision`, `audit` |
-| `executor` | `claim`, `next`, `checkpoint`, `submit`, `release`, `handoff`, `heartbeat`, `show`, `status`, `context` |
+| `administrator` | `post`, `review`, `close`, `cancel`, `supersede`, `prune`, `release`, `handoff`, `heartbeat`, `show`, `status`, `context`, `decision`, `audit`, `doctor` |
+| `decider` | `post`, `review`, `show`, `status`, `context`, `decision`, `audit`, `doctor` |
+| `executor` | `claim`, `next`, `checkpoint`, `submit`, `release`, `handoff`, `heartbeat`, `show`, `status`, `context`, `doctor` |
+
+`schema` and `init-project` operate without a project registration or state database.
 
 Visibility:
 
@@ -60,10 +62,13 @@ approved/in_progress -> cancelled (administrator only)
 - `checkpoint` records progress without leaving `in_progress`; `heartbeat` refreshes
   liveness and binds a session. Changing device requires a checkpoint then `handoff`.
 - `submit` writes one submission and moves to `review` (`completed`) or `blocked`.
+  For `completed`, the core mechanically verifies clean worktree state, `HEAD` commit,
+  `allowed_paths`/`forbidden_paths`, artifacts, declared gates and collects Git `diff_stats`.
 - `review approve` recomputes declared gates, stores `approved_submission_id` and
   clears the claim. `review rework` returns the task to `ready`.
-- `close` verifies that the target branch contains the approved commit, verifies
-  artifacts and removes the worktree.
+- `close` verifies integration on `--target-branch` according to `--merge-strategy`
+  (`ancestor` default, `squash`, or `rebase`, with optional `--allow-diverged` when
+  conflict edits changed the patch), verifies artifacts and removes the worktree.
 - `cancel` and `supersede` preserve history. `prune` reclaims terminal worktrees.
 
 A task keeps at most one active device. Concurrency is bounded by
@@ -71,26 +76,31 @@ A task keeps at most one active device. Concurrency is bounded by
 
 ## 4. Command-line contract
 
-Global options must precede the command. The installed `agenthub` entry point and
-`python agent_hub.py` use the same CLI. Pass an explicit `--config FILE` when
-using the installed entry point with a private registration.
+Global options must precede the command. The installed `agenthub` entry point,
+`python -m agenthub` and `python agent_hub.py` share the same CLI. Pass `--config FILE`,
+`AGENTHUB_CONFIG`, `--project ID`, or `AGENTHUB_PROJECT` explicitly; single-project
+inference is never performed.
 
 ```text
-agent_hub.py [--project ID] [--config FILE] [--state FILE] [--device ID]
-             [--session ID] [--text] [--version] <command> ...
+agenthub [--project ID] [--config FILE] [--state FILE] [--device ID]
+         [--session ID] [--lang en|zh-CN] [--compact] [--text] [--version]
+         <command> ...
 ```
 
-`--json` is accepted as a hidden no-op for older scripts. `--local` and `rpc` are
-internal/trusted interfaces and are not part of the public command table.
+Language resolution order is `--lang` > `AGENTHUB_LANG` > `project.json` `locale` > `en`.
+`--compact` emits single-line compact JSON without dropping any fields. `--view summary|full`
+is available on `status`, `context` and `show` to trim heavy nested fields for compact agent
+context budgets. `--json` is accepted as a hidden no-op for older scripts. `--local` and
+`rpc` are internal/trusted interfaces and are not part of the public command table.
 
 ### 4.1 Public commands
 
 | Command | Purpose |
 | --- | --- |
-| `status` | List authorized task summaries; `--all`, `--mine`, `--assignee`, `--decision` |
-| `context` | Unified workbench: focus packet, review queue, counts, recent decisions |
+| `status` | List authorized task summaries; `--all`, `--mine`, `--assignee`, `--decision`, `--view` |
+| `context` | Unified workbench: focus packet, review queue, counts, recent decisions; `--view` |
 | `next` | Return the next execution focus; `--available` restricts to unclaimed work |
-| `show` | Full task packet plus recent submissions; `--submissions N` (0-50) |
+| `show` | Full task packet plus recent submissions; `--submissions N` (0-50), `--view` |
 | `post` | Publish an immutable task contract; `--dry-run` validates it before publishing |
 | `claim` | Claim a named task, or the next available task when the ID is omitted |
 | `release` | Return an in-progress task to ready; `--if-expired` requires an expired lease |
@@ -99,12 +109,15 @@ internal/trusted interfaces and are not part of the public command table.
 | `heartbeat` | Refresh liveness, bind a session and optionally set a lease |
 | `submit` | Submit `completed` or `blocked` evidence |
 | `review` | `--action approve` or `--action rework` with a note |
-| `close` | Verify integration and remove the task worktree |
+| `close` | Verify integration (`--merge-strategy ancestor|squash|rebase`, `--allow-diverged`) and remove worktree |
 | `cancel` | Cancel a task while preserving history |
 | `supersede` | Atomically cancel an old task and publish its replacement |
 | `prune` | Report or remove terminal worktrees; `--apply` performs removal |
 | `decision` | Record or revise the decision that authorizes contracts |
 | `audit` | Read the event log; `--limit`, `--entity`, `--action` |
+| `schema` | Inspect or validate embedded Draft 2020-12 JSON Schemas (`list`, `show`, `validate`) |
+| `doctor` | Run non-mutating config, Git, SQLite and optional `--check-remote` SSH diagnostics |
+| `init-project` | Scaffold a local or remote project registration (`--mode local|remote`, `--dry-run`) |
 
 `rpc` exists only for the SSH proxy and is hidden from help, documentation and tests
 of the public surface.
@@ -120,10 +133,11 @@ Every public command prints one envelope on success:
 Domain and input errors print to stderr and exit `2`:
 
 ```json
-{"ok": false, "error": {"code": "task.not_found", "message": "...", "details": {}}}
+{"ok": false, "error": {"code": "task.not_found", "message": "...", "hint": "...", "details": {}}}
 ```
 
-`--text` prints a human-readable summary or `[AgentHub] <code>: <message>` on error.
+`hint` and `details` are optional. `--text` prints a human-readable summary or
+`[AgentHub] <code>: <message>` (plus `Hint: <hint>` when present) on error.
 Unexpected/infrastructure errors exit `1`. Argparse usage errors remain argparse-style
 and exit `2`.
 
@@ -169,6 +183,9 @@ transaction before creating the task and recording the publication event.
 | `domain.error` | Compatibility fallback for an unclassified domain error |
 
 ## 5. Task contract 2.0
+
+Canonical machine-readable Draft 2020-12 JSON Schemas ship inside `agenthub.schemas`
+and can be inspected or validated locally via `agenthub schema`.
 
 Required fields:
 
@@ -221,10 +238,10 @@ Submission result:
 - `completed`: `summary`, `commit`, `tests[]`, `evidence[]`, optional `gate_results`.
 - `blocked`: `summary`, `blocker`, `decision_needed`, optional `gate_results`.
 
-`submit` computes `gates`; clients must not send a `gates` field. A completed
-submission missing gate results is rejected. A failed gate is rejected for
-`completed` and accepted for `blocked`; `review approve` recomputes the gate result
-instead of trusting any stored pass flag.
+`submit` computes `gates` and mechanically collects `diff_stats`; clients must not send
+a `gates` or `diff_stats` field. A completed submission missing gate results is rejected.
+A failed gate is rejected for `completed` and accepted for `blocked`; `review approve`
+recomputes the gate result instead of trusting any stored pass flag.
 
 ## 6. Project configuration
 
@@ -234,6 +251,7 @@ Configuration schema is `1`. The canonical keys are:
 {
   "schema_version": 1,
   "project_id": "<project>",
+  "locale": "en",
   "devices": {"<authority>": {}, "<client>": {}},
   "agents": {
     "<admin>": {"roles": ["administrator", "decider"], "devices": ["<client>"]},
@@ -254,6 +272,7 @@ Configuration schema is `1`. The canonical keys are:
 }
 ```
 
+- `locale`: optional default language (`"en"` or `"zh-CN"`, default `"en"`).
 - `execution.max_active_tasks_per_executor`: 1-32, default 1. Only `in_progress`
   tasks consume a slot. `agents.<id>.max_active_tasks` may lower the limit.
 - `execution.max_contract_bytes`: 4096-65536, default 16384.
@@ -262,11 +281,8 @@ Configuration schema is `1`. The canonical keys are:
 - `task_naming` is optional. When present, both patterns must contain a `seq` named
   group; sequence is global, monotonic and never reused. The core does not interpret
   phase/domain/type vocabulary.
-- Removed keys (`agenthub_version`, `project_name`, `workflow`,
-  `messaging_transports`, `lark_workflow`, `execution.concurrency`,
-  `execution.isolation`, `task_naming.enum_description`, `phase_domains`,
-  `domain_types`) are ignored so an older private registration still loads. They
-  should be removed from the registration at deployment time.
+- Removed 2.4.3 keys are ignored so an older private registration still loads, and
+  `doctor` warns when they remain present.
 - If an older configuration sets `execution.concurrency` to
   `multiple_tasks_per_executor` without `max_active_tasks_per_executor`, loading fails
   instead of silently reducing concurrency to one.
@@ -335,15 +351,18 @@ supported rollback path.
 - With remote access enabled, any registered device except `state_authority.host`
   proxies through SSH. `--local` forces local execution.
 - SSH failure returns the SSH exit code and never falls back to a local database.
-- Deployment replaces managed files one by one, verifies every hash before the first
-  replacement, retains the replaced generation, restores it when the deployed runtime
-  cannot load the deployed configuration, and supports `--verify` and `--rollback`.
+- Deployment replaces managed files one by one, automatically expanding `src/agenthub`
+  package files alongside `agent_hub.py`, verifies every hash before the first
+  replacement, retains the replaced generation (`staging-previous`), restores it when
+  the deployed runtime cannot load the deployed configuration, and supports `--verify`
+  and `--rollback` (including one-time fallback to legacy `staging-v23-previous`).
 - Deployment never modifies SQLite state. Back up state separately, especially before
   a schema change.
 
 ## 10. Version and documentation policy
 
-- `agent_hub.py` `VERSION` is the runtime and wheel metadata source of truth.
+- `src/agenthub/constants.py` `VERSION` (re-exported as `agenthub.VERSION` and
+  `agent_hub.VERSION`) is the runtime and wheel metadata source of truth.
 - `CHANGELOG.md` must contain `## <VERSION> —` for the current runtime.
 - README, project registration docs, SECURITY and templates do not repeat the version.
 - `release-files.json` is the exact public file allowlist. The release scanner checks

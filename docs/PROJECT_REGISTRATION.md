@@ -9,6 +9,7 @@ piece of infrastructure.
 | Core concept | Project-defined value |
 |---|---|
 | project selector | `project_id` |
+| default locale | `locale` (optional: `en` or `zh-CN`) |
 | Agent identity | keys under `agents` |
 | device identity | keys under `devices` |
 | authority host | `state_authority.host` |
@@ -23,6 +24,22 @@ registration.
 
 ## New project checklist
 
+You can scaffold a registration directly with `agenthub init-project`:
+
+- **Single-machine multi-window (`--mode local`)**:
+  ```sh
+  agenthub init-project <project_id> --dir projects/<project_id> --mode local --repo <repo_path>
+  ```
+  Generates a minimal `remote.enabled: false` registration, role markdowns, and a local
+  convenience wrapper (`agenthub-local.sh` / `agenthub-local.cmd`) pre-bound to `--config`
+  and `--device local` (without bypassing explicit project selection).
+- **Authority + SSH client (`--mode remote`)**:
+  ```sh
+  agenthub init-project <project_id> --dir projects/<project_id> --mode remote --ssh-host <alias> --repo <repo_path>
+  ```
+
+Manual checklist (or customization after `init-project`):
+
 1. Copy `templates/project.example.json` to a private
    `projects/<project_id>/project.json`. Registrations are Git-ignored; never force-add
    them to the public repository. Replace every placeholder, including object keys.
@@ -33,14 +50,16 @@ registration.
 5. Select a worktree root outside cloud-synchronized control-plane storage. Set
    `execution.artifact_root` only if contracts will declare `artifacts`; it must not
    be inside the worktree root.
-6. Configure SSH alias, strict options and `remote.shell` as `windows_cmd` or
-   `posix_sh`; set the matching `deployment.adapter`.
+6. For remote setups, configure SSH alias, strict options and `remote.shell` as
+   `windows_cmd` or `posix_sh`; set the matching `deployment.adapter`.
 7. Create `AGENTS.md`, role files and an OS-specific launcher from `templates/`.
 8. Declare every deployed file in `deployment.managed_files`, including README and
-   role files.
+   role files. Pointing `"source": "../../agent_hub.py"` automatically expands and
+   hash-verifies the `src/agenthub` package alongside the compatibility shim.
 9. Set `execution.max_active_tasks_per_executor` (default 1) and optionally
    `agents.<id>.max_active_tasks`.
-10. Run the structural audit and tests, then deploy without resetting state.
+10. Run `agenthub --config projects/<project_id>/project.json --device <device> doctor`,
+    `python scripts/audit_agenthub.py`, and tests, then deploy without resetting state.
 11. Run the authority-host smoke test before production tasks. It clones the
     repository into a temporary directory and uses disposable state and worktrees; it
     never runs the private launcher.
@@ -53,14 +72,7 @@ reported as `mirror:unexpected`.
 
 See [the specification](SPEC.md#6-project-configuration) for the canonical key set and
 defaults. Removed 2.4.3 keys are ignored for compatibility, but a new registration
-must not include them. In particular:
-
-- Use `execution.max_active_tasks_per_executor`; do not use `execution.concurrency`.
-- Use the generic `task_naming` keys only:
-  `task_pattern`, `chain_pattern`, `seq_digits`. The core does not interpret
-  phase/domain/type vocabulary.
-- Do not include `agenthub_version`, `project_name`, `workflow`,
-  `messaging_transports`, `lark_workflow` or `execution.isolation`.
+must not include them (`doctor` warns if any remain).
 
 ## Sessions, concurrency and long tasks
 
@@ -80,13 +92,12 @@ task ID selects the next available task; `release` returns a stuck in-progress t
 ## Upgrading a registration
 
 1. Back up the authority SQLite database in an SQLite-aware way.
-2. Install the runtime and update role instructions for the current command surface
-   (`init` and `claim-next` are removed).
-3. The first command migrates schema 4 to schema 5 after writing a `v4` backup.
-4. Remove the old optional keys listed above.
-5. Run the audit, tests and isolated smoke check.
-6. Deploy with `scripts/deploy_project.py`, then run `--verify` and the authority smoke
-   test. Deployment never touches state.
+2. Install the runtime and update role instructions for the current command surface.
+3. The first write command migrates schema 4 to schema 5 after writing a `v4` backup.
+4. Remove obsolete optional keys and run `doctor` + audit + tests.
+5. Deploy with `scripts/deploy_project.py` (supports legacy `../../agent_hub.py` entries
+   by expanding `src/agenthub` automatically), then run `--verify` and the authority
+   smoke test. Deployment never touches state.
 
 Schema 5 is not readable by 2.4.3. To roll back, stop the authority, restore the
 generated `state.db.v4-<timestamp>.bak`, and run the older runtime.

@@ -1,0 +1,952 @@
+"""Task lifecycle transitions and decision management."""
+from __future__ import annotations
+
+import fnmatch
+import sqlite3
+from pathlib import Path
+from typing import Any, cast
+
+from . import contracts, db, git_ops, queries
+from .config import self_review_policy, session_policy, task_limit
+from .constants import TERMINAL_STATUSES
+from .errors import HubError
+from .i18n import tr
+
+
+def do_post(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    raw: str,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    contracts.identity(config, agent, device, "post")
+    spec = contracts.validate_task_contract(config, raw)
+    if dry_run:
+        acknowledgements = contracts.check_task_constraints(conn, config, spec)
+        result: dict[str, Any] = {"id": spec["id"], "dry_run": True}
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            acknowledgements = contracts.insert_task(conn, config, agent, spec, db.now())
+            detail: dict[str, Any] = {
+                key: spec[key] for key in ("title", "priority", "assignee", "decision_key", "base_commit")
+            }
+            if acknowledgements:
+                detail["path_overlap_ack"] = acknowledgements
+            db.record(conn, agent, device, "task.post", spec["id"], detail)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        result = {"id": spec["id"], "status": "ready"}
+    warnings = []
+    if acknowledgements:
+        warnings.append({
+            "code": "path.overlap.ack",
+            "message": tr("warn.path_overlap_ack"),
+            "acknowledgements": acknowledgements,
+        })
+    return result | {"warnings": warnings}
+
+
+def claim_task(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    row: sqlite3.Row,
+    session: str | None,
+    lease_minutes: int | None,
+) -> dict[str, Any]:
+    task_id = str(row["task_id"])
+    if row["assignee"] != agent:
+        raise HubError(
+            "identity.permission",
+            tr("err.identity.claim_assignee", task_id=task_id, assignee=row["assignee"], agent=agent),
+        )
+    if row["status"] != "ready" or row["claimed_by"]:
+        raise HubError("task.state", tr("err.task.not_claimable", task_id=task_id, status=row["status"]))
+    if session_policy(config) == "required" and not session:
+        raise HubError("task.session", tr("err.task.session_claim_required"))
+    dependencies = contracts.dependency_state(conn, row)
+    if not dependencies["satisfied"]:
+        detail = ", ".join(f"{item['task_id']}({item['status']})" for item in dependencies["unmet"])
+        raise HubError("dependency.unmet", tr("err.dep.unmet", task_id=task_id, detail=detail))
+    seconds = contracts.lease_seconds_argument(lease_minutes)
+    contracts.ensure_capacity(conn, config, agent)
+    git_ops.ensure_worktree(config, row)
+    stamp = db.now()
+    conn.execute(
+        "UPDATE tasks SET status='in_progress',claimed_by=?,active_device=?,claim_session=?,"
+        "last_heartbeat_at=?,lease_seconds=?,claim_generation=claim_generation+1,updated_at=? WHERE task_id=?",
+        (agent, device, session, stamp, seconds, stamp, task_id),
+    )
+    updated = db.load_task(conn, task_id)
+    db.record(
+        conn,
+        agent,
+        device,
+        "task.claim",
+        task_id,
+        {
+            "worktree": row["worktree_path"],
+            "branch": row["branch"],
+            "session": session,
+            "lease_seconds": seconds,
+            "generation": updated["claim_generation"],
+        },
+    )
+    return queries.task_packet(conn, updated, config, session)
+
+
+def do_claim(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    task_id: str | None,
+    session: str | None,
+    lease_minutes: int | None,
+) -> dict[str, Any]:
+    contracts.identity(config, agent, device, "claim")
+    packet: dict[str, Any] | None = None
+    skipped: list[dict[str, Any]] = []
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if task_id:
+            packet = claim_task(conn, config, agent, device, db.load_task(conn, task_id), session, lease_minutes)
+        else:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE assignee=? AND status='ready' AND claimed_by IS NULL "
+                "ORDER BY priority,created_at,task_id",
+                (agent,),
+            ).fetchall()
+            for row in rows:
+                state = contracts.dependency_state(conn, row)
+                if not state["satisfied"]:
+                    skipped.append({
+                        "task_id": row["task_id"],
+                        "reason": "dependencies_unmet",
+                        "dependencies": state["unmet"],
+                    })
+                    continue
+                packet = claim_task(conn, config, agent, device, row, session, lease_minutes)
+                break
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    warnings: list[dict[str, Any]] = []
+    if packet:
+        stale = packet.get("dependencies", {}).get("stale_base", [])
+        if stale:
+            warnings.append({
+                "code": "dependency.stale_base",
+                "message": tr("warn.stale_base"),
+                "stale_base": stale,
+            })
+    return {
+        "task": packet,
+        "skipped": skipped,
+        "concurrency": {"active": len(contracts.active_task_ids(conn, agent)), "limit": task_limit(config, agent)},
+        "session": session,
+        "warnings": warnings,
+    }
+
+
+def do_release(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    task_id: str,
+    reason: str,
+    session: str | None,
+    if_expired: bool = False,
+) -> dict[str, Any]:
+    info = contracts.identity(config, agent, device, "release")
+    if not reason.strip():
+        raise HubError("input.invalid", tr("err.input.empty_release_reason"))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.load_task(conn, task_id)
+        if row["status"] != "in_progress":
+            raise HubError("task.state", tr("err.task.state_release", status=row["status"]))
+        administrator = "administrator" in set(info.get("roles", []))
+        forced = row["claimed_by"] != agent
+        if forced and not administrator:
+            raise HubError("identity.permission", tr("err.identity.release_owner"))
+        lease = contracts.lease_state(row)
+        if if_expired:
+            if not administrator:
+                raise HubError("identity.permission", tr("err.identity.release_expired_admin"))
+            if not lease["lease_seconds"]:
+                raise HubError("task.state", tr("err.task.state_no_lease"))
+            if not lease["expired"]:
+                raise HubError("task.state", tr("err.task.state_lease_active", remaining=lease["remaining_seconds"]))
+        if not forced:
+            contracts.require_session(config, row, session, "release")
+            if row["active_device"] != device:
+                raise HubError(
+                    "task.state",
+                    tr("err.task.state_release_device", active_device=row["active_device"]),
+                    hint=tr("hint.handoff_first", active_device=row["active_device"], device=device),
+                )
+        db.clear_claim(conn, task_id, "ready", db.now())
+        db.record(
+            conn,
+            agent,
+            device,
+            "task.release",
+            task_id,
+            {
+                "executor": row["claimed_by"],
+                "previous_status": row["status"],
+                "worktree": row["worktree_path"],
+                "branch": row["branch"],
+                "session": row["claim_session"],
+                "lease_expired": lease["expired"],
+                "reason": reason.strip(),
+                "forced": forced,
+            },
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"task_id": task_id, "status": "ready", "warnings": []}
+
+
+def fresh_checkpoint_event(
+    conn: sqlite3.Connection, task_id: str, executor: str, device: str
+) -> sqlite3.Row | None:
+    boundary = conn.execute(
+        "SELECT event_id FROM events WHERE entity_id=? AND action IN "
+        "('task.claim','task.handoff','task.handoff.force') ORDER BY event_id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    checkpoint = conn.execute(
+        "SELECT event_id,detail_json FROM events WHERE entity_id=? AND action='task.checkpoint' "
+        "AND agent_id=? AND device=? ORDER BY event_id DESC LIMIT 1",
+        (task_id, executor, device),
+    ).fetchone()
+    if not boundary or not checkpoint or checkpoint["event_id"] <= boundary["event_id"]:
+        return None
+    return cast(sqlite3.Row, checkpoint)
+
+
+def do_handoff(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    task_id: str,
+    to_device: str,
+    note: str,
+    session: str | None,
+) -> dict[str, Any]:
+    info = contracts.identity(config, agent, device, "handoff")
+    if not note.strip():
+        raise HubError("input.invalid", tr("err.input.empty_handoff_note"))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.load_task(conn, task_id)
+        if row["status"] != "in_progress" or not row["claimed_by"]:
+            raise HubError("task.state", tr("err.task.state_handoff"))
+        executor = str(row["claimed_by"])
+        executor_info = config["agents"].get(executor, {})
+        if to_device not in executor_info.get("devices", []):
+            raise HubError(
+                "identity.device",
+                tr("err.identity.handoff_device", executor=executor, to_device=to_device),
+            )
+        forced = "administrator" in set(info.get("roles", [])) and agent != executor
+        if not forced:
+            if agent != executor:
+                raise HubError("identity.permission", tr("err.identity.handoff_owner"))
+            if row["active_device"] != device:
+                raise HubError(
+                    "task.state",
+                    tr("err.task.state_handoff_device", active_device=row["active_device"]),
+                )
+            contracts.require_session(config, row, session, "handoff")
+        checkpoint = fresh_checkpoint_event(conn, task_id, executor, row["active_device"] or "")
+        if not forced and checkpoint is None:
+            raise HubError(
+                "task.state",
+                tr("err.task.state_handoff_checkpoint"),
+                hint=tr(
+                    "hint.checkpoint_before_handoff",
+                    active_device=row["active_device"] or device,
+                    agent=executor,
+                    task_id=task_id,
+                ),
+            )
+        stamp = db.now()
+        db.touch_claim(conn, task_id, stamp, active_device=to_device)
+        db.record(
+            conn,
+            agent,
+            device,
+            "task.handoff.force" if forced else "task.handoff",
+            task_id,
+            {
+                "from_device": row["active_device"],
+                "to_device": to_device,
+                "executor": executor,
+                "session": row["claim_session"],
+                "note": note.strip(),
+                "checkpoint_missing": checkpoint is None,
+                "checkpoint_event_id": checkpoint["event_id"] if checkpoint else None,
+            },
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {
+        "task_id": task_id,
+        "from_device": row["active_device"],
+        "to_device": to_device,
+        "session": row["claim_session"],
+    }
+
+
+def do_checkpoint(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    task_id: str,
+    raw: str,
+    session: str | None,
+) -> dict[str, Any]:
+    contracts.identity(config, agent, device, "checkpoint")
+    progress = contracts.read_json_argument(raw, "checkpoint")
+    summary = contracts.required_text(progress, "summary", 1200)
+    next_step = contracts.required_text(progress, "next_step", 1200)
+    evidence = progress.get("evidence", [])
+    if not isinstance(evidence, list) or len(evidence) > 20 or any(
+        not isinstance(item, str) or not item.strip() for item in evidence
+    ):
+        raise HubError("contract.invalid", tr("err.contract.checkpoint_evidence"))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.load_task(conn, task_id)
+        if row["claimed_by"] != agent or row["status"] != "in_progress":
+            raise HubError("task.state", tr("err.task.state_checkpoint_owner"))
+        if row["active_device"] != device:
+            raise HubError(
+                "task.state",
+                tr("err.task.state_wrong_device", active_device=row["active_device"]),
+                hint=tr("hint.handoff_first", active_device=row["active_device"], device=device),
+            )
+        contracts.require_session(config, row, session, "checkpoint")
+        stamp = db.now()
+        cursor = conn.execute(
+            "INSERT INTO checkpoints(task_id,agent_id,device,summary,next_step,evidence_json,generation,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (task_id, agent, device, summary, next_step, db.json_dump(evidence), row["claim_generation"], stamp),
+        )
+        db.touch_claim(conn, task_id, stamp)
+        db.record(
+            conn,
+            agent,
+            device,
+            "task.checkpoint",
+            task_id,
+            {"summary": summary, "next_step": next_step, "generation": row["claim_generation"]},
+        )
+        conn.commit()
+        assert cursor.lastrowid is not None
+        checkpoint_id = int(cursor.lastrowid)
+    except Exception:
+        conn.rollback()
+        raise
+    return {"task_id": task_id, "checkpoint_id": checkpoint_id, "generation": row["claim_generation"]}
+
+
+def do_heartbeat(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    task_id: str,
+    session: str | None,
+    lease_minutes: int | None,
+    note: str = "",
+) -> dict[str, Any]:
+    info = contracts.identity(config, agent, device, "heartbeat")
+    if not session:
+        raise HubError("task.session", tr("err.task.session_heartbeat_required"))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.load_task(conn, task_id)
+        if row["status"] != "in_progress":
+            raise HubError("task.state", tr("err.task.state_heartbeat", status=row["status"]))
+        administrator = "administrator" in set(info.get("roles", []))
+        forced = administrator and agent != row["claimed_by"]
+        if not forced:
+            if row["claimed_by"] != agent:
+                raise HubError("identity.permission", tr("err.identity.heartbeat_owner"))
+            if row["active_device"] != device:
+                raise HubError(
+                    "task.state",
+                    tr("err.task.state_wrong_device", active_device=row["active_device"]),
+                    hint=tr("hint.handoff_first", active_device=row["active_device"], device=device),
+                )
+        if row["claim_session"] and row["claim_session"] != session:
+            raise HubError(
+                "task.session",
+                tr("err.task.session_heartbeat_mismatch", task_id=task_id, bound=row["claim_session"], session=session),
+            )
+        seconds = row["lease_seconds"] if lease_minutes is None else contracts.lease_seconds_argument(lease_minutes)
+        stamp = db.now()
+        db.touch_claim(conn, task_id, stamp, claim_session=session, lease_seconds=seconds)
+        if not row["claim_session"]:
+            db.record(
+                conn,
+                agent,
+                device,
+                "task.session.bind",
+                task_id,
+                {
+                    "session": session,
+                    "executor": row["claimed_by"],
+                    "forced": forced,
+                    "active_device": row["active_device"],
+                    "note": note.strip(),
+                },
+            )
+        conn.commit()
+        updated = db.load_task(conn, task_id)
+    except Exception:
+        conn.rollback()
+        raise
+    return {
+        "task_id": task_id,
+        "session": session,
+        "heartbeat_at": stamp,
+        "lease": contracts.lease_state(updated),
+    }
+
+
+def do_submit(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    task_id: str,
+    raw: str,
+    session: str | None,
+) -> dict[str, Any]:
+    contracts.identity(config, agent, device, "submit")
+    result = contracts.read_json_argument(raw, "submission_result")
+    outcome = contracts.required_text(result, "outcome")
+    if outcome not in {"completed", "blocked"}:
+        raise HubError("contract.invalid", tr("err.contract.outcome"))
+    contracts.required_text(result, "summary")
+    if "gates" in result:
+        raise HubError("contract.invalid", tr("err.contract.no_client_gates"))
+    if "diff_stats" in result:
+        raise HubError("contract.invalid", tr("err.contract.no_client_diff_stats"))
+    commit = ""
+    if outcome == "completed":
+        contracts.required_list(result, "evidence")
+        contracts.required_list(result, "tests")
+        commit = contracts.required_text(result, "commit", 80)
+        git_ops.validate_revision(commit, "result.commit")
+        target = "review"
+    else:
+        contracts.required_text(result, "blocker")
+        contracts.required_text(result, "decision_needed")
+        target = "blocked"
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.load_task(conn, task_id)
+        if row["claimed_by"] != agent or row["status"] != "in_progress":
+            raise HubError("task.state", tr("err.task.state_submit_owner"))
+        if row["active_device"] != device:
+            raise HubError(
+                "task.state",
+                tr("err.task.state_wrong_device", active_device=row["active_device"]),
+                hint=tr("hint.handoff_first", active_device=row["active_device"], device=device),
+            )
+        contracts.require_session(config, row, session, "submit")
+        contract = contracts.task_contract(row)
+        gate_definitions = contract.get("gates", [])
+        evaluated = contracts.evaluate_gates(
+            gate_definitions, result.get("gate_results"), require_all=(outcome == "completed")
+        )
+        if outcome == "completed":
+            failed = [gate for gate in evaluated if not gate["passed"]]
+            if failed:
+                detail = "; ".join(
+                    f"{gate['id']} ({gate['metric']}): {gate['value']} {gate['operator']} {gate['threshold']}"
+                    for gate in failed
+                )
+                raise HubError(
+                    "gate.failed",
+                    tr("err.gate.failed_submit", detail=detail),
+                    hint=tr("hint.submit_blocked"),
+                )
+        if evaluated:
+            result["gates"] = evaluated
+        stats_summary: dict[str, int] | None = None
+        if outcome == "completed":
+            worktree = str(row["worktree_path"])
+            branch = git_ops.git(config, "branch", "--show-current", cwd=worktree)
+            if branch != row["branch"]:
+                raise HubError("git.error", tr("err.git.submit_branch", branch=branch, expected=row["branch"]))
+            head = git_ops.git(config, "rev-parse", "HEAD", cwd=worktree)
+            if head != commit:
+                raise HubError("git.error", tr("err.git.submit_head", commit=commit, head=head))
+            dirty = git_ops.git(config, "status", "--porcelain", cwd=worktree)
+            if dirty:
+                raise HubError("git.error", tr("err.git.submit_dirty"))
+            if not git_ops.git_ok(config, "merge-base", "--is-ancestor", row["base_commit"], commit, cwd=worktree):
+                raise HubError("git.error", tr("err.git.submit_ancestor"))
+            changed = git_ops.changed_paths(config, str(row["base_commit"]), commit, worktree)
+            allowed = contract.get("allowed_paths", [])
+            forbidden = contract.get("forbidden_paths", [])
+            outside = [path for path in changed if not any(fnmatch.fnmatch(path, pattern) for pattern in allowed)]
+            denied = [path for path in changed if any(fnmatch.fnmatch(path, pattern) for pattern in forbidden)]
+            if outside or denied:
+                raise HubError("path.boundary", tr("err.path.boundary", outside=outside, denied=denied))
+            contracts.verify_artifacts(config, contract.get("artifacts", []), f"task {task_id}")
+            collected_stats = git_ops.diff_stats(config, str(row["base_commit"]), commit, worktree)
+            result["diff_stats"] = collected_stats
+            stats_summary = {
+                "files_changed": int(collected_stats["files_changed"]),
+                "insertions": int(collected_stats["insertions"]),
+                "deletions": int(collected_stats["deletions"]),
+            }
+        stamp = db.now()
+        cursor = conn.execute(
+            "INSERT INTO submissions(task_id,agent_id,device,outcome,result_json,created_at) VALUES(?,?,?,?,?,?)",
+            (task_id, agent, device, outcome, db.json_dump(result), stamp),
+        )
+        assert cursor.lastrowid is not None
+        submission_id = int(cursor.lastrowid)
+        conn.execute(
+            "UPDATE tasks SET status=?,approved_submission_id=NULL,lease_seconds=0,last_heartbeat_at=?,updated_at=? "
+            "WHERE task_id=?",
+            (target, stamp, stamp, task_id),
+        )
+        event_detail: dict[str, Any] = {
+            "summary": result["summary"],
+            "session": row["claim_session"],
+            "submission_id": submission_id,
+        }
+        if stats_summary is not None:
+            event_detail["diff_stats"] = stats_summary
+        db.record(conn, agent, device, f"task.submit.{outcome}", task_id, event_detail)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"task_id": task_id, "status": target, "submission_id": submission_id, "warnings": []}
+
+
+def do_review(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    task_id: str,
+    action: str,
+    note: str,
+) -> dict[str, Any]:
+    contracts.identity(config, agent, device, "review")
+    if not note.strip():
+        raise HubError("input.invalid", tr("err.input.empty_review_note"))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.load_task(conn, task_id)
+        if action == "approve":
+            if row["status"] != "review":
+                raise HubError("task.state", tr("err.task.state_approve"))
+            submission = queries.latest_submission(conn, task_id)
+            if not submission:
+                raise HubError("task.state", tr("err.task.state_approve_no_submission"))
+            submitted = queries.submission_result(submission) or {}
+            contract = contracts.task_contract(row)
+            gate_definitions = contract.get("gates", [])
+            if gate_definitions:
+                evaluated = contracts.evaluate_gates(
+                    gate_definitions, submitted.get("gate_results"), require_all=True
+                )
+                failed = [gate for gate in evaluated if not gate["passed"]]
+                if failed:
+                    detail = "; ".join(
+                        f"{gate['id']} ({gate['metric']}): {gate['value']} {gate['operator']} {gate['threshold']}"
+                        for gate in failed
+                    )
+                    raise HubError("gate.failed", tr("err.gate.failed_approve", detail=detail))
+            target = "approved"
+            submission_id: int | None = int(submission["submission_id"])
+        elif action == "rework":
+            if row["status"] not in {"review", "blocked"}:
+                raise HubError("task.state", tr("err.task.state_rework"))
+            target = "ready"
+            submission_id = None
+        else:
+            raise HubError("input.invalid", tr("err.input.review_action"))
+        self_executed = bool(row["claimed_by"] and row["claimed_by"] == agent)
+        if self_executed and self_review_policy(config, agent) == "forbid":
+            raise HubError(
+                "identity.permission",
+                tr("err.identity.self_review_forbid", agent=agent, task_id=task_id),
+            )
+        db.clear_claim(conn, task_id, target, db.now(), approved_submission_id=submission_id)
+        db.record(
+            conn,
+            agent,
+            device,
+            f"task.review.{action}",
+            task_id,
+            {"note": note.strip(), "self_review": self_executed, "submission_id": submission_id},
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"task_id": task_id, "status": target, "submission_id": submission_id, "self_review": self_executed}
+
+
+def do_close(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    task_id: str,
+    merge_commit: str,
+    target_branch: str,
+    note: str,
+    merge_strategy: str = "ancestor",
+    allow_diverged: bool = False,
+) -> dict[str, Any]:
+    contracts.identity(config, agent, device, "close")
+    conn.execute("BEGIN IMMEDIATE")
+    worktree = Path("")
+    remove_worktree = False
+    remove_branch = False
+    branch = ""
+    try:
+        row = db.load_task(conn, task_id)
+        if row["status"] != "approved":
+            raise HubError("task.state", tr("err.task.state_close"))
+        submission = queries.approved_submission(conn, row) or queries.latest_submission(conn, task_id)
+        if not submission:
+            raise HubError("task.state", tr("err.task.state_close_no_submission"))
+        result = queries.submission_result(submission) or {}
+        task_commit = contracts.required_text(result, "commit", 80)
+        git_ops.validate_revision(task_commit, "result.commit")
+        if not note.strip():
+            raise HubError("input.invalid", tr("err.input.empty_close_note"))
+        git_ops.validate_revision(merge_commit, "merge_commit")
+        git_ops.validate_branch_name(target_branch, "target_branch")
+        merge_info = git_ops.verify_merge_strategy(
+            config,
+            str(row["base_commit"]),
+            task_commit,
+            merge_commit,
+            target_branch,
+            merge_strategy,
+            allow_diverged,
+        )
+        contract = contracts.task_contract(row)
+        contracts.verify_artifacts(config, contract.get("artifacts", []), f"task {task_id}")
+        worktree = Path(row["worktree_path"])
+        branch = str(row["branch"])
+        if worktree.exists():
+            if git_ops.git(config, "status", "--porcelain", cwd=str(worktree)):
+                raise HubError("git.error", tr("err.git.close_dirty"))
+            head = git_ops.git(config, "rev-parse", "HEAD", cwd=str(worktree))
+            if head != task_commit:
+                raise HubError(
+                    "git.error", tr("err.git.close_head_mismatch", head=head, task_commit=task_commit)
+                )
+            remove_worktree = True
+        remove_branch = (
+            branch != target_branch
+            and bool(git_ops.git(config, "show-ref", "--verify", f"refs/heads/{branch}", check=False))
+        )
+        db.clear_claim(conn, task_id, "closed", db.now())
+        detail: dict[str, Any] = {
+            "task_commit": task_commit,
+            "merge_commit": merge_commit,
+            "executor": submission["agent_id"],
+            "target_branch": target_branch,
+            "session": row["claim_session"],
+            "note": note.strip(),
+            "submission_id": submission["submission_id"],
+            **merge_info,
+        }
+        artifacts = contract.get("artifacts", [])
+        if artifacts:
+            detail["artifacts"] = artifacts
+        db.record(conn, agent, device, "task.close", task_id, detail)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    cleanup_errors: list[str] = []
+    if remove_worktree:
+        try:
+            git_ops.git(config, "worktree", "remove", str(worktree))
+        except (HubError, OSError) as exc:
+            cleanup_errors.append(f"worktree: {exc}")
+    if remove_branch:
+        try:
+            git_ops.git(config, "branch", "-d", branch)
+        except (HubError, OSError) as exc:
+            cleanup_errors.append(f"branch: {exc}")
+    warnings = []
+    if cleanup_errors:
+        warnings.append({
+            "code": "cleanup.pending",
+            "message": tr("warn.cleanup_pending"),
+            "errors": cleanup_errors,
+        })
+    return {
+        "task_id": task_id,
+        "status": "closed",
+        "target_branch": target_branch,
+        "merge_commit": merge_commit,
+        "merge_strategy": merge_info["merge_strategy"],
+        "patch_verified": merge_info["patch_verified"],
+        "warnings": warnings,
+    }
+
+
+def do_cancel(
+    conn: sqlite3.Connection, config: dict[str, Any], agent: str, device: str, task_id: str, reason: str
+) -> dict[str, Any]:
+    info = contracts.identity(config, agent, device, "cancel")
+    if not reason.strip():
+        raise HubError("input.invalid", tr("err.input.empty_cancel_reason"))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.load_task(conn, task_id)
+        forced = row["status"] in {"in_progress", "approved"} and "administrator" in set(info.get("roles", []))
+        if row["status"] not in {"ready", "blocked", "review"} and not forced:
+            raise HubError("task.state", tr("err.task.state_cancel", status=row["status"]))
+        stamp = db.now()
+        db.clear_claim(
+            conn,
+            task_id,
+            "cancelled",
+            stamp,
+            cancelled_at=stamp,
+            cancelled_by=agent,
+            cancel_reason=reason.strip(),
+        )
+        db.record(
+            conn,
+            agent,
+            device,
+            "task.cancel",
+            task_id,
+            {
+                "reason": reason.strip(),
+                "previous_status": row["status"],
+                "executor": row["claimed_by"],
+                "forced": forced,
+            },
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    dependents = contracts.dependents_of(conn, task_id)
+    warnings = []
+    if dependents:
+        warnings.append({
+            "code": "dependency.cancelled",
+            "message": tr("warn.dep_cancelled"),
+            "dependents": dependents,
+        })
+    return {"task_id": task_id, "status": "cancelled", "warnings": warnings}
+
+
+def do_prune(
+    conn: sqlite3.Connection, config: dict[str, Any], agent: str, device: str, apply_changes: bool
+) -> dict[str, Any]:
+    """Reclaim worktrees nothing is working in. Reports first; only --apply removes."""
+    contracts.identity(config, agent, device, "prune")
+    repository = Path(str(config["execution"]["repository"])).expanduser().resolve()
+    root = Path(str(config["execution"]["worktree_root"])).expanduser().resolve()
+    rows = conn.execute("SELECT * FROM tasks").fetchall()
+    by_path = {str(Path(row["worktree_path"]).expanduser().resolve()): row for row in rows}
+    report: list[dict[str, Any]] = []
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for entry in git_ops.parse_worktree_listing(git_ops.git(config, "worktree", "list", "--porcelain")):
+            resolved = Path(str(entry["path"])).expanduser().resolve()
+            if resolved == repository:
+                continue
+            row = by_path.get(str(resolved))
+            task_id = str(row["task_id"]) if row else None
+            status = str(row["status"]) if row else None
+            reason = None
+            if row is not None and status not in TERMINAL_STATUSES:
+                reason = f"live task ({status})"
+            elif row is None and not resolved.is_relative_to(root):
+                reason = "not a registered task and outside worktree_root"
+            elif not resolved.exists():
+                reason = "directory is gone; the stale entry is cleared by worktree prune"
+            else:
+                try:
+                    if git_ops.git(config, "status", "--porcelain", cwd=str(resolved)):
+                        reason = "uncommitted changes"
+                except HubError:
+                    reason = "git could not read this worktree"
+            action = "skipped" if reason else ("removed" if apply_changes else "would-remove")
+            item: dict[str, Any] = {
+                "path": str(resolved),
+                "task_id": task_id,
+                "status": status,
+                "branch": entry["branch"],
+                "action": action,
+            }
+            if reason:
+                item["reason"] = reason
+            elif apply_changes:
+                git_ops.git(config, "worktree", "remove", str(resolved))
+                branch = entry["branch"]
+                if branch and branch.startswith("agenthub/") and git_ops.git_ok(
+                    config, "show-ref", "--verify", f"refs/heads/{branch}"
+                ):
+                    git_ops.git(config, "branch", "-D", branch)
+                db.record(
+                    conn,
+                    agent,
+                    device,
+                    "worktree.prune",
+                    task_id or str(resolved),
+                    {"path": str(resolved), "branch": branch, "task_id": task_id},
+                )
+            report.append(item)
+        if apply_changes:
+            git_ops.git(config, "worktree", "prune")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {
+        "applied": apply_changes,
+        "worktree_root": str(root),
+        "candidates": report,
+        "removed": sum(1 for item in report if item["action"] == "removed"),
+        "skipped": sum(1 for item in report if item["action"] == "skipped"),
+        "note": tr("text.prune_note_applied") if apply_changes else tr("text.prune_note_dry"),
+        "warnings": [],
+    }
+
+
+def do_supersede(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    task_id: str,
+    new_spec: str,
+    reason: str,
+) -> dict[str, Any]:
+    contracts.identity(config, agent, device, "supersede")
+    if not reason.strip():
+        raise HubError("input.invalid", tr("err.input.empty_supersede_reason"))
+    spec = contracts.validate_task_contract(config, new_spec)
+    new_id = str(spec["id"])
+    acknowledgements: list[dict[str, Any]] = []
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        old_row = db.load_task(conn, task_id)
+        if old_row["status"] not in {"ready", "blocked", "review", "in_progress"}:
+            raise HubError("task.state", tr("err.task.state_supersede", status=old_row["status"]))
+        if old_row["superseded_by"]:
+            raise HubError(
+                "task.state",
+                tr("err.task.state_already_superseded", task_id=task_id, superseded_by=old_row["superseded_by"]),
+            )
+        stamp = db.now()
+        acknowledgements = contracts.insert_task(conn, config, agent, spec, stamp, supersedes=task_id)
+        detail: dict[str, Any] = {"new_task": new_id, "reason": reason.strip()}
+        if acknowledgements:
+            detail["path_overlap_ack"] = acknowledgements
+        db.record(conn, agent, device, "task.supersede.new_posted", task_id, detail)
+        db.clear_claim(
+            conn,
+            task_id,
+            "cancelled",
+            stamp,
+            cancelled_at=stamp,
+            cancelled_by=agent,
+            cancel_reason=f"superseded by {new_id}: {reason.strip()}",
+            superseded_by=new_id,
+        )
+        db.record(
+            conn,
+            agent,
+            device,
+            "task.supersede.old_cancelled",
+            task_id,
+            {"new_task": new_id, "reason": reason.strip(), "previous_status": old_row["status"]},
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    warnings = []
+    if acknowledgements:
+        warnings.append({
+            "code": "path.overlap.ack",
+            "message": tr("warn.path_overlap_ack"),
+            "acknowledgements": acknowledgements,
+        })
+    dependents = contracts.dependents_of(conn, task_id)
+    if dependents:
+        warnings.append({
+            "code": "dependency.cancelled",
+            "message": tr("warn.dep_superseded"),
+            "dependents": dependents,
+        })
+    return {"old_task": task_id, "new_task": new_id, "warnings": warnings}
+
+
+def do_decision(
+    conn: sqlite3.Connection,
+    config: dict[str, Any],
+    agent: str,
+    device: str,
+    key: str,
+    summary: str,
+    rationale: str,
+) -> dict[str, Any]:
+    contracts.identity(config, agent, device, "decision")
+    if not key.strip() or not summary.strip() or not rationale.strip():
+        raise HubError("input.invalid", tr("err.input.empty_decision_fields"))
+    stamp = db.now()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "INSERT INTO decisions(decision_key,summary,rationale,decided_by,device,updated_at) VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(decision_key) DO UPDATE SET summary=excluded.summary,rationale=excluded.rationale,"
+            "decided_by=excluded.decided_by,device=excluded.device,updated_at=excluded.updated_at",
+            (key, summary, rationale, agent, device, stamp),
+        )
+        conn.execute(
+            "INSERT INTO decision_revisions(decision_key,summary,rationale,decided_by,device,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (key, summary, rationale, agent, device, stamp),
+        )
+        db.record(conn, agent, device, "decision.set", key, {"summary": summary})
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return {"key": key, "summary": summary, "warnings": []}

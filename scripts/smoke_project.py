@@ -83,6 +83,8 @@ def main() -> int:
 
         worktree: Path | None = None
         try:
+            doctor = call("--device", admin_device, "doctor", administrator)
+            assert doctor["ok"] is True
             call("--device", admin_device, "decision", administrator, "--key", "SMOKE-D",
                  "--summary", "route", "--rationale", "AgentHub smoke")
             packet = json.dumps({

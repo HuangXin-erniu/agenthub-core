@@ -8,7 +8,10 @@ import unittest
 from pathlib import Path
 
 from support import (
-    ROOT, HubFixture, create_v4_database, hub, previous_release_runtime,
+    HubFixture,
+    create_v4_database,
+    hub,
+    previous_release_runtime,
 )
 
 

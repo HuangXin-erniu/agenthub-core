@@ -22,7 +22,7 @@ The full contract, command, configuration and state semantics live in
 ## Architecture
 
 ```text
-AgentHub core: lifecycle, role permissions, contract validation, SQLite state
+AgentHub core (src/agenthub/): lifecycle, roles, schemas, SQLite state, i18n
     |
 Private project registration: agents, devices, paths, SSH and deployment mapping
     |
@@ -42,10 +42,12 @@ command with the new version's wheel.
 ```sh
 uv tool install "<wheel path or release asset URL>"
 agenthub --version
-agenthub --config "<path to your private project.json>" --device <device_id> context <decider_agent_id>
+agenthub init-project my-project --dir ./my-project --mode local --repo /path/to/repo
+agenthub --config ./my-project/project.json --device local doctor
+agenthub --config ./my-project/project.json --device local context decider
 ```
 
-From a source checkout, the equivalent commands use `python agent_hub.py`:
+From a source checkout, use `python -m agenthub` or the compatibility shim `python agent_hub.py`:
 
 ```sh
 python agent_hub.py --project <project_id> --device <device_id> context <decider_agent_id>
@@ -54,57 +56,58 @@ python agent_hub.py --project <project_id> --device <device_id> --session <windo
   next <executor_agent_id> --available
 ```
 
-Commands before the subcommand are global. For a local authority with an explicit
-private configuration, use `--local --config <config_file>`. Always declare the
-device. JSON arguments accept inline JSON or `@<file>` for `--spec`, `--progress` and
-`--result`.
+Global options (`--project`, `--config`, `--state`, `--device`, `--session`, `--lang`,
+`--compact`, `--text`) must precede the subcommand. Select a registration explicitly via
+`--config`, `AGENTHUB_CONFIG`, `--project`, or `AGENTHUB_PROJECT`. JSON arguments accept
+inline JSON or `@<file>` for `--spec`, `--progress` and `--result`.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `status`, `context`, `next`, `show`, `audit` | Inspect authorized state |
+| `status`, `context`, `next`, `show`, `audit` | Inspect authorized state (`--view summary\|full`) |
 | `decision`, `post` | Record a decision and publish its contract |
 | `claim`, `release` | Claim work or return it to the queue |
 | `checkpoint`, `heartbeat`, `handoff` | Save progress, refresh liveness, move device |
-| `submit`, `review`, `close` | Submit evidence, review and integrate |
+| `submit`, `review`, `close` | Submit evidence, review and integrate (`--merge-strategy`) |
 | `cancel`, `supersede`, `prune` | Preserve cancellation/replacement and reclaim worktrees |
-
-`claim <agent> [task_id]` claims a named task, or the next available task when the ID
-is omitted. Ordinary commands open or migrate the state database. `post --dry-run`
-requires an initialized schema 5 database and reads its current state.
+| `schema`, `doctor`, `init-project` | Inspect/validate JSON Schemas, run diagnostics, scaffold projects |
 
 All commands print one JSON envelope (`{"ok": true, "data": ...}`) and use
-`{"ok": false, "error": {"code": ...}}` on stderr for domain errors. `--text` prints a
-human-readable view. See [the command contract](docs/SPEC.md#4-command-line-contract).
+`{"ok": false, "error": {"code": ..., "message": ..., "hint": ...}}` on stderr for domain
+errors. Pass `--compact` for single-line JSON, `--lang zh-CN` (or `AGENTHUB_LANG=zh-CN`)
+for Simplified Chinese, and `--text` for a human-readable view. See
+[the command contract](docs/SPEC.md#4-command-line-contract).
 
 ## Contract and workflow
 
 A minimal contract requires `id`, `title`, `objective`, `assignee`, `decision_key`,
 `base_commit`, `instructions`, `acceptance` and `allowed_paths`. Optional fields add
 `forbidden_paths`, `depends_on`, numeric `gates`, `artifacts`, `allow_path_overlap`,
-priority and `chain_id`.
+`priority` and `chain_id`. Inspect formal Draft 2020-12 JSON Schemas with `agenthub schema list`.
 
 ```sh
 # decision and contract
-python agent_hub.py ... decision <admin> --key D-1 --summary "..." --rationale "..."
-python agent_hub.py ... post <admin> --spec @task.json --dry-run
-python agent_hub.py ... post <admin> --spec @task.json
+agenthub ... decision <admin> --key D-1 --summary "..." --rationale "..."
+agenthub ... post <admin> --spec @task.json --dry-run
+agenthub ... post <admin> --spec @task.json
 
 # execution
-python agent_hub.py ... --session win-a claim <executor> TASK-001
-python agent_hub.py ... --session win-a checkpoint <executor> TASK-001 --progress @progress.json
-python agent_hub.py ... --session win-a submit <executor> TASK-001 --result @result.json
+agenthub ... --session win-a claim <executor> TASK-001
+agenthub ... --session win-a checkpoint <executor> TASK-001 --progress @progress.json
+agenthub ... --session win-a submit <executor> TASK-001 --result @result.json
 
 # review and integration
-python agent_hub.py ... review <decider> TASK-001 --action approve --note "..."
-# merge through the project's normal reviewed Git process, then:
-python agent_hub.py ... close <admin> TASK-001 --merge-commit <sha> --target-branch main --note "..."
+agenthub ... review <decider> TASK-001 --action approve --note "..."
+# merge through the project's normal reviewed Git process (ff/merge, squash, or rebase), then:
+agenthub ... close <admin> TASK-001 --merge-commit <sha> --target-branch main \
+  --merge-strategy ancestor --note "..."
 ```
 
-`submit` computes declared gates; a failed required gate must be returned as a
-`blocked` submission. `close` verifies that the target branch contains the approved
-commit and removes the worktree.
+`submit` evaluates declared gates and mechanically records Git `diff_stats`; a failed
+required gate must be returned as a `blocked` submission. `close` verifies integration
+against `--target-branch` (`ancestor`, `squash`, or `rebase`, with `--allow-diverged`
+for conflict-adjusted PR merges) and removes the worktree.
 
 ## Concurrency, sessions and state
 
@@ -115,14 +118,8 @@ allow more, optionally lowered per Agent. Only `in_progress` tasks consume a slo
 A claim records the caller-declared session. `checkpoint`, `submit`, `handoff` and
 `release` reject another window of the same identity. With
 `execution.session_policy: required`, claims need a session and an unbound legacy
-claim must be bound once with `--session <id> heartbeat <executor> <task_id>`. A lease is advisory:
-expiry is reported but never releases work automatically.
-
-To resume after the old window stops, run `--text status <executor> --mine` to
-find the session and active device, then run `--device <device> --session <id> --text
-show <executor> <task_id>` for the worktree and next checkpoint step. To move to
-another device, run `checkpoint` and then `handoff` from the active device. In the
-receiving window, use `to_device` and pass `session` when the claim has one.
+claim must be bound once with `--session <id> heartbeat <executor> <task_id>`. A lease is
+advisory: expiry is reported but never releases work automatically.
 
 The authority owns SQLite state and worktrees. Keep them outside synchronized
 folders; back up state separately. Schema 4 is migrated to schema 5 on first open
@@ -137,24 +134,10 @@ python -m unittest discover -s tests -v
 python scripts/check_release.py
 ```
 
-Deployment replaces managed files individually but verifies every hash before the
-first replacement, retains the replaced generation, restores it when the deployed
-runtime cannot load the deployed configuration, and supports `--dry-run`, `--verify`
-and `--rollback`. It never modifies SQLite state. The smoke script clones the
-configured repository into a temporary directory and uses disposable state.
-
-## Upgrade from 2.4.3
-
-1. Stop authority commands and back up SQLite state in an SQLite-aware way.
-2. Install the current runtime.
-3. The first command migrates schema 4 to schema 5 and writes a v4 backup. Keep it
-   until the new state is proven; it is the downgrade path.
-4. Remove the old optional keys from the private registration: `agenthub_version`,
-   `project_name`, `workflow`, `messaging_transports`, `lark_workflow`,
-   `execution.concurrency`, `execution.isolation`, and the task-naming catalogue
-   keys. See the [registration guide](docs/PROJECT_REGISTRATION.md) for current keys.
-5. Update role instructions that still mention `init` or `claim-next`.
-6. Run the audit, tests and isolated smoke check before resuming work.
+Deployment replaces managed files individually, automatically expanding `src/agenthub/`
+alongside `agent_hub.py`, verifies every SHA-256 hash before the first replacement,
+retains the replaced generation (`staging-previous`), restores it if the self-check
+fails, and supports `--dry-run`, `--verify` and `--rollback`. It never modifies SQLite state.
 
 ## Contributing and license
 

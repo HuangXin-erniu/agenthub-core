@@ -45,7 +45,7 @@ class ContractTests(HubFixture):
         self.assertEqual(preview["id"], "T-2")
         self.assertIs(preview["dry_run"], True)
         self.assertEqual(preview["warnings"][0]["code"], "path.overlap.ack")
-        self.assertIn("预检通过 T-2", self.call_text(*args, "--dry-run"))
+        self.assertIn("Dry-run passed T-2", self.call_text(*args, "--dry-run"))
         self.assertEqual(self.state.read_bytes(), state_before)
         self.assertFalse(self.worktrees.exists())
         self.assertEqual(git(self.repo, "branch", "--list", "agenthub/*"), "")

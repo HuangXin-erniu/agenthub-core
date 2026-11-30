@@ -116,6 +116,8 @@ def disk_files(root: Path) -> dict[str, tuple[str, bytes]]:
         relative = target.relative_to(root)
         if ".git" in relative.parts or "__pycache__" in relative.parts:
             continue
+        if relative.parts[0] in {".mypy_cache", ".ruff_cache", ".pytest_cache"}:
+            continue
         if target.is_symlink():
             result[relative.as_posix()] = ("120000", b"")
         elif target.is_file():

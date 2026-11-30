@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import json
 import re
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,11 +16,24 @@ IGNORED_PROJECT_DIRS = {".git", ".zcode", "__pycache__"}
 IGNORED_PROJECT_FILES = {".DS_Store"}
 IGNORED_PROJECT_SUFFIXES = {".pyc"}
 FORBIDDEN_TEMPLATE_KEYS = {
-    "agenthub_version", "project_name", "workflow", "messaging_transports", "lark_workflow",
-    "concurrency", "isolation", "enum_description", "phase_domains", "domain_types",
+    "agenthub_version",
+    "project_name",
+    "workflow",
+    "messaging_transports",
+    "lark_workflow",
+    "concurrency",
+    "isolation",
+    "enum_description",
+    "phase_domains",
+    "domain_types",
 }
-FORBIDDEN_CORE_MARKERS = ("phase_domains", "domain_types", "enum_description",
-                          "messaging_transports", "lark_workflow")
+FORBIDDEN_CORE_MARKERS = (
+    "phase_domains",
+    "domain_types",
+    "enum_description",
+    "messaging_transports",
+    "lark_workflow",
+)
 
 
 def ignored_project_artifact(relative: Path) -> bool:
@@ -46,12 +60,29 @@ def changelog_findings(root: Path, version: str) -> list[str]:
     return [] if f"## {version} —" in changelog else ["version:CHANGELOG.md"]
 
 
+def _core_python_surfaces(root: Path) -> list[str]:
+    surfaces = ["agent_hub.py"]
+    pkg_dir = root / "src" / "agenthub"
+    if pkg_dir.is_dir():
+        surfaces.extend(
+            path.relative_to(root).as_posix()
+            for path in sorted(pkg_dir.rglob("*.py"))
+            if "__pycache__" not in path.parts
+        )
+    return surfaces
+
+
 def audit(root: Path = ROOT) -> dict:
     root = root.resolve()
     findings: list[str] = []
-    core_files = ["agent_hub.py", "scripts/deploy_project.py", "scripts/smoke_project.py",
-                  "scripts/check_release.py", "scripts/audit_agenthub.py"]
-    for relative in core_files:
+    core_surfaces = _core_python_surfaces(root)
+    script_files = [
+        "scripts/deploy_project.py",
+        "scripts/smoke_project.py",
+        "scripts/check_release.py",
+        "scripts/audit_agenthub.py",
+    ]
+    for relative in [*core_surfaces, *script_files]:
         try:
             ast.parse((root / relative).read_text(encoding="utf-8"), filename=relative)
         except (OSError, SyntaxError):
@@ -59,10 +90,21 @@ def audit(root: Path = ROOT) -> dict:
     if findings:
         return {"ok": False, "projects": 0, "findings": findings}
 
-    spec = importlib.util.spec_from_file_location("agenthub_structural_audit", root / "agent_hub.py")
-    hub = importlib.util.module_from_spec(spec)
-    assert spec.loader
-    spec.loader.exec_module(hub)
+    src_dir = root / "src"
+    added_sys_path = False
+    if src_dir.is_dir() and str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+        added_sys_path = True
+    try:
+        spec = importlib.util.spec_from_file_location("agenthub_structural_audit", root / "agent_hub.py")
+        assert spec is not None and spec.loader is not None
+        hub = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = hub
+        spec.loader.exec_module(hub)
+    finally:
+        if added_sys_path and str(src_dir) in sys.path:
+            sys.path.remove(str(src_dir))
+
     findings.extend(changelog_findings(root, hub.VERSION))
 
     try:
@@ -76,10 +118,16 @@ def audit(root: Path = ROOT) -> dict:
             if name not in naming or "seq" not in re.compile(naming[name]).groupindex:
                 findings.append(f"template:{name}")
         hub.validate_execution_config(template["execution"])
+        if hasattr(hub, "validate_document"):
+            hub.validate_document("project-config", {**template, "project_id": "example-project"})
     except (OSError, ValueError, KeyError, TypeError, re.error, hub.HubError):
         findings.append("template:invalid")
 
-    for surface in ("agent_hub.py", "templates/project.example.json"):
+    marker_surfaces = [*core_surfaces, "templates/project.example.json"]
+    schemas_dir = root / "src" / "agenthub" / "schemas"
+    if schemas_dir.is_dir():
+        marker_surfaces.extend(path.relative_to(root).as_posix() for path in sorted(schemas_dir.glob("*.json")))
+    for surface in marker_surfaces:
         try:
             content = (root / surface).read_text(encoding="utf-8")
         except OSError:
@@ -129,6 +177,10 @@ def audit(root: Path = ROOT) -> dict:
             seen[key] = project_id
         required = {"project.json", "README.md", "AGENTS.md"}
         required.update(instruction_files(config.get("instructions", {})))
+        if not config.get("remote", {}).get("enabled"):
+            for local_wrapper in ("agenthub-local.sh", "agenthub-local.cmd"):
+                if (project_dir / local_wrapper).is_file():
+                    required.add(local_wrapper)
         for entry in config.get("deployment", {}).get("managed_files", []):
             source = entry.get("source") if isinstance(entry, dict) else None
             if not isinstance(source, str):
@@ -152,11 +204,15 @@ def audit(root: Path = ROOT) -> dict:
             if relative.as_posix() not in required:
                 findings.append(f"mirror:unexpected:{target.relative_to(root).as_posix()}")
         identities.update([project_id, *(agent for agent in config["agents"] if agent not in hub.PERMISSIONS)])
-        identities.update(str(value) for value in (
-            config["execution"]["repository"], config["execution"]["worktree_root"],
-            config["state_authority"]["database"],
-        ))
-        for surface in ("agent_hub.py", "scripts/deploy_project.py"):
+        identities.update(
+            str(value)
+            for value in (
+                config["execution"]["repository"],
+                config["execution"]["worktree_root"],
+                config["state_authority"]["database"],
+            )
+        )
+        for surface in (*core_surfaces, "scripts/deploy_project.py"):
             content = (root / surface).read_text(encoding="utf-8")
             for marker in identities:
                 if len(marker) >= 4 and re.search(
@@ -165,13 +221,15 @@ def audit(root: Path = ROOT) -> dict:
                     findings.append(f"boundary:instance-marker:{surface}")
 
     for target in root.rglob("*.db"):
-        if ".git" not in target.parts and target.resolve() not in allowed_states:
+        rel_parts = target.relative_to(root).parts
+        if rel_parts[0] in {".git", ".mypy_cache", ".ruff_cache", ".pytest_cache"}:
+            continue
+        if target.resolve() not in allowed_states:
             findings.append(f"state:unexpected:{target.relative_to(root).as_posix()}")
     for relative in ("lark_agent_hub.py", "lark_listener.py"):
         if (root / relative).exists():
             findings.append(f"legacy:unexpected:{relative}")
-    return {"ok": not findings, "version": hub.VERSION, "projects": len(configs),
-            "findings": sorted(set(findings))}
+    return {"ok": not findings, "version": hub.VERSION, "projects": len(configs), "findings": sorted(set(findings))}
 
 
 def main() -> int:

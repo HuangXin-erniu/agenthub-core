@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.5.0 — 2026-11-30
+
+### Added
+
+- Modularized the monolithic single-file runtime into the zero-dependency `src/agenthub/` package with PEP 561 `py.typed` markers, `python -m agenthub` execution, and a root `agent_hub.py` compatibility shim.
+- Bilingual i18n catalog (`en` default and `zh-CN`) resolved via `--lang` > `AGENTHUB_LANG` > `project.json` `locale` > `en`, forwarded cleanly over SSH RPC.
+- Five embedded JSON Schema Draft 2020-12 definitions (`task-contract`, `project-config`, `checkpoint`, `submission`, `cli-envelope`) and the `schema list|show|validate` command with zero external schema dependencies.
+- `init-project` scaffolding command (`--mode local|remote`, `--dry-run`, `--force`) and read-only `doctor` diagnostic command (`--check-remote`), plus explicit `AGENTHUB_CONFIG` environment selector support.
+- ACI-oriented output controls: global `--compact` single-line lossless JSON, `--view summary|full` on `status`/`context`/`show`, and actionable `error.hint` recovery guidance.
+- Harness Engineering Git verification: mechanical `diff_stats` telemetry collected on `completed` submissions (rejecting client-supplied `diff_stats`) and `close --merge-strategy ancestor|squash|rebase` with `--allow-diverged` audit provenance.
+- `ruff` and `mypy --strict` quality configuration in `pyproject.toml` and CI `quality` job.
+
+### Changed
+
+- Default runtime errors and `--text` labels switched from hardcoded Chinese to canonical English while retaining full `zh-CN` support via `--lang zh-CN`, `AGENTHUB_LANG=zh-CN`, or `locale: "zh-CN"`.
+- `scripts/deploy_project.py` automatically expands `src/agenthub/` package files alongside `agent_hub.py` with per-file SHA-256 verification and renames staging directories from `staging-v23`/`staging-v23-previous`/`activate-v23.ps1` to `staging`/`staging-previous`/`activate.ps1` (retaining one-time `--rollback` fallback to `staging-v23-previous`).
+- `scripts/audit_agenthub.py` validates all `src/agenthub/**/*.py` modules and checks `templates/project.example.json` against `project-config.v1.schema.json`.
+- `scripts/smoke_project.py` exercises `doctor` during isolated smoke verification.
+
+### Upgrade notes
+
+Database schema remains `5` and configuration schema remains `1`. Existing `2.4.5`/`2.4.6` registrations and SQLite databases continue working without migration. Scripts that previously matched Chinese `--text` strings should pass `--lang zh-CN` or consume JSON output. When deploying to remote authorities via `scripts/deploy_project.py`, legacy `"source": "../../agent_hub.py"` entries expand automatically into the sibling `agenthub/` package directory.
+
 ## 2.4.6 — 2026-11-20
 
 ### Added

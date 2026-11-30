@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import unittest
+from unittest import mock
 
 from support import ROOT, HubFixture, hub
 
@@ -16,12 +18,14 @@ class CliTests(HubFixture):
         self.assertEqual(help_result.returncode, 0, help_result.stderr)
         for name in hub.PUBLIC_COMMANDS:
             self.assertIn(name, help_result.stdout)
-        for removed in ("init", "claim-next", "rpc"):
+        for removed in ("init,", "claim-next", "rpc"):
             self.assertNotIn(removed, help_result.stdout)
 
     def test_envelope_and_text_modes(self):
-        raw = self.raw_call("--device", "client_primary", "decision", "admin_agent",
-                            "--key", "D-1", "--summary", "s", "--rationale", "r")
+        raw = self.raw_call(
+            "--device", "client_primary", "decision", "admin_agent",
+            "--key", "D-1", "--summary", "s", "--rationale", "r",
+        )
         payload = json.loads(raw)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["data"]["key"], "D-1")
@@ -44,9 +48,19 @@ class CliTests(HubFixture):
         self.assertEqual(self.cli("claim-next", "worker_a").returncode, 2)
 
     def test_project_is_never_inferred_from_a_single_registration(self):
-        with self.assertRaises(hub.HubError) as raised:
-            hub.config_path(None, None)
-        self.assertEqual(raised.exception.code, "input.invalid")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENTHUB_CONFIG", None)
+            os.environ.pop("AGENTHUB_PROJECT", None)
+            with self.assertRaises(hub.HubError) as raised:
+                hub.config_path(None, None)
+            self.assertEqual(raised.exception.code, "input.invalid")
+
+    def test_agenthub_config_env_selects_explicit_config(self):
+        with mock.patch.dict(os.environ, {"AGENTHUB_CONFIG": str(self.config)}):
+            self.assertEqual(hub.config_path(None, None), self.config.resolve())
+            self.decide()
+            status = self.call("--device", "authority", "status", "worker_a")
+            self.assertEqual(status["project"], "test")
 
     def test_status_visibility_is_role_scoped(self):
         self.decide()
@@ -75,14 +89,15 @@ class CliTests(HubFixture):
         self.assertIn("tasks", data)
 
     def test_error_codes_are_literal_and_documented(self):
-        source = (ROOT / "agent_hub.py").read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        used = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "HubError":
-                self.assertGreaterEqual(len(node.args), 2, ast.unparse(node))
-                self.assertIsInstance(node.args[0], ast.Constant, ast.unparse(node))
-                used.add(node.args[0].value)
+        py_files = [ROOT / "agent_hub.py", *sorted((ROOT / "src" / "agenthub").rglob("*.py"))]
+        used: set[str] = set()
+        for path in py_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "HubError":
+                    self.assertGreaterEqual(len(node.args), 2, f"{path}: {ast.unparse(node)}")
+                    self.assertIsInstance(node.args[0], ast.Constant, f"{path}: {ast.unparse(node)}")
+                    used.add(str(node.args[0].value))
         self.assertTrue(used <= hub.ERROR_CODES, used - hub.ERROR_CODES)
         spec = (ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8")
         for code in hub.ERROR_CODES:
