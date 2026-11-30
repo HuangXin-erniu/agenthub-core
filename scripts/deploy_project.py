@@ -471,8 +471,14 @@ def deploy_posix(
         + " ".join(shlex.quote(value) for value in [staging, previous, *directories])
     )
     run(["ssh", host, "sh", "-c", shlex.quote(prepare)])
-    for entry in entries:
-        run(["scp", str(entry["source"]), f"{host}:{staging}/{entry['stage']}"])
+    with tempfile.TemporaryDirectory(prefix="agenthub-stage-") as local_stage_raw:
+        local_stage = Path(local_stage_raw)
+        staged_paths: list[str] = []
+        for entry in entries:
+            staged_file = local_stage / str(entry["stage"])
+            shutil.copy2(entry["source"], staged_file)
+            staged_paths.append(str(staged_file))
+        run(["scp", *staged_paths, f"{host}:{staging}/"])
     script = activation_script(root, staging, previous, entries, reset_state, state, launcher, hub, config)
     result = run(["ssh", host, "sh", "-c", shlex.quote(script)], capture=True)
     return result.stdout if result else ""
@@ -501,11 +507,18 @@ def deploy_windows(
         run(["powershell", "-NoProfile", "-EncodedCommand", ps_encoded(prepare)])
     else:
         run(["ssh", host, "powershell", "-NoProfile", "-EncodedCommand", ps_encoded(prepare)])
-    for entry in entries:
-        if local:
+    if local:
+        for entry in entries:
             shutil.copy2(entry["source"], PureWindowsPath(staging) / str(entry["stage"]))
-        else:
-            run(["scp", str(entry["source"]), f"{host}:{staging.replace(chr(92), '/')}/{entry['stage']}"])
+    else:
+        with tempfile.TemporaryDirectory(prefix="agenthub-stage-") as local_stage_raw:
+            local_stage = Path(local_stage_raw)
+            staged_paths: list[str] = []
+            for entry in entries:
+                staged_file = local_stage / str(entry["stage"])
+                shutil.copy2(entry["source"], staged_file)
+                staged_paths.append(str(staged_file))
+            run(["scp", *staged_paths, f"{host}:{staging.replace(chr(92), '/')}/"])
     activate = activation_script_windows(root, staging, previous, entries, reset_state, state, launcher, hub, config)
     remote_script = root + "\\.agenthub\\" + ACTIVATE_SCRIPT_NAME
     with tempfile.TemporaryDirectory(prefix="agenthub-deploy-") as temp:
