@@ -8,7 +8,7 @@ The authority host owns SQLite state and canonical Git/worktree operations. Keep
 
 State migration is a privileged write. The runtime copies schema 4 to `state.db.v4-<UTC timestamp>.bak` before migrating to schema 5. That backup contains task contracts, evidence and audit events: protect it like the database, and delete it only after the new state is proven. Schema 5 is not readable by 2.4.3; restore the backup to downgrade.
 
-Treat configurations and task instructions as trusted inputs. Do not use arbitrary remote host names, shell fragments or unreviewed path values: deployment and Windows proxy adapters construct shell commands. Inspect `--dry-run`, use simple administrator-controlled paths, and retain strict SSH host-key checking. Deployment replaces files individually rather than as one transaction, but it verifies every hash before the first replacement, retains the generation it replaces, restores it if the deployed runtime cannot load the deployed configuration, and offers `--rollback`. Never use `--reset-state` on an authority whose history must be preserved.
+Treat configurations and task instructions as trusted inputs. Do not use arbitrary remote host names, shell fragments or unreviewed path values: deployment and Windows proxy adapters construct shell commands. Inspect `--dry-run`, use simple administrator-controlled paths, and retain strict SSH host-key checking. Deployment verifies all staged hashes, locks activation, and journals the files being replaced before writing. It commits the rollback generation after the deployed runtime loads its configuration. Use `--rollback` with a retained generation. Keep SQLite state and its companion files outside the managed deployment list.
 
 ## Publishing safely
 

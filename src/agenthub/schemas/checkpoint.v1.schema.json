@@ -3,7 +3,7 @@
   "$id": "https://agenthub.dev/schemas/checkpoint.v1.schema.json",
   "title": "AgentHub Task Checkpoint Payload",
   "type": "object",
-  "additionalProperties": false,
+  "additionalProperties": true,
   "required": ["summary", "next_step"],
   "properties": {
     "summary": {

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,7 +15,7 @@ from .i18n import tr
 
 
 def now() -> str:
-    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+    return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
 def json_dump(value: Any) -> str:
@@ -41,8 +43,6 @@ def connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=30000")
-    if not read_only:
-        conn.execute("PRAGMA journal_mode=WAL")
     return conn
 
 
@@ -67,8 +67,8 @@ def read_schema_version(conn: sqlite3.Connection) -> int | None:
         return None
     try:
         return int(row[0])
-    except (TypeError, ValueError):
-        return None
+    except (TypeError, ValueError) as exc:
+        raise HubError("state.migration", tr("err.migration.unknown_table")) from exc
 
 
 def _detect_schema(conn: sqlite3.Connection) -> int | None:
@@ -93,95 +93,158 @@ def create_indexes(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_decision_revisions_key ON decision_revisions(decision_key, revision_id)")
 
 
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decisions (
+    decision_key TEXT PRIMARY KEY,
+    summary TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    decided_by TEXT NOT NULL,
+    device TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decision_revisions (
+    revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    decision_key TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    decided_by TEXT NOT NULL,
+    device TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    device TEXT NOT NULL,
+    action TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    detail_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 50,
+    assignee TEXT NOT NULL,
+    decision_key TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    contract_json TEXT NOT NULL,
+    approved_submission_id INTEGER,
+    chain_id TEXT,
+    supersedes TEXT,
+    superseded_by TEXT,
+    created_by TEXT NOT NULL,
+    claimed_by TEXT,
+    active_device TEXT,
+    claim_session TEXT,
+    last_heartbeat_at TEXT,
+    lease_seconds INTEGER NOT NULL DEFAULT 0,
+    claim_generation INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    cancelled_at TEXT,
+    cancelled_by TEXT,
+    cancel_reason TEXT
+);
+CREATE TABLE IF NOT EXISTS checkpoints (
+    checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    device TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    next_step TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+CREATE TABLE IF NOT EXISTS submissions (
+    submission_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    device TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(task_id) REFERENCES tasks(task_id)
+);
+"""
+_SCHEMA_STATEMENTS = [statement.strip() for statement in _SCHEMA.split(";") if statement.strip()]
+_SCHEMA_TABLES = {
+    statement.split()[5]: statement.replace(" IF NOT EXISTS", "", 1)
+    for statement in _SCHEMA_STATEMENTS
+}
+_SCHEMA_COLUMNS = {
+    name: {line.split()[0] for line in sql.splitlines()[1:-1] if not line.lstrip().startswith("FOREIGN KEY")}
+    for name, sql in _SCHEMA_TABLES.items()
+}
+
+
 def create_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS metadata (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS decisions (
-            decision_key TEXT PRIMARY KEY,
-            summary TEXT NOT NULL,
-            rationale TEXT NOT NULL,
-            decided_by TEXT NOT NULL,
-            device TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS decision_revisions (
-            revision_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            decision_key TEXT NOT NULL,
-            summary TEXT NOT NULL,
-            rationale TEXT NOT NULL,
-            decided_by TEXT NOT NULL,
-            device TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS events (
-            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            occurred_at TEXT NOT NULL,
-            agent_id TEXT NOT NULL,
-            device TEXT NOT NULL,
-            action TEXT NOT NULL,
-            entity_id TEXT NOT NULL,
-            detail_json TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS tasks (
-            task_id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            status TEXT NOT NULL,
-            priority INTEGER NOT NULL DEFAULT 50,
-            assignee TEXT NOT NULL,
-            decision_key TEXT NOT NULL,
-            base_commit TEXT NOT NULL,
-            branch TEXT NOT NULL,
-            worktree_path TEXT NOT NULL,
-            contract_json TEXT NOT NULL,
-            approved_submission_id INTEGER,
-            chain_id TEXT,
-            supersedes TEXT,
-            superseded_by TEXT,
-            created_by TEXT NOT NULL,
-            claimed_by TEXT,
-            active_device TEXT,
-            claim_session TEXT,
-            last_heartbeat_at TEXT,
-            lease_seconds INTEGER NOT NULL DEFAULT 0,
-            claim_generation INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            cancelled_at TEXT,
-            cancelled_by TEXT,
-            cancel_reason TEXT
-        );
-        CREATE TABLE IF NOT EXISTS checkpoints (
-            checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT NOT NULL,
-            agent_id TEXT NOT NULL,
-            device TEXT NOT NULL,
-            summary TEXT NOT NULL,
-            next_step TEXT NOT NULL,
-            evidence_json TEXT NOT NULL,
-            generation INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(task_id) REFERENCES tasks(task_id)
-        );
-        CREATE TABLE IF NOT EXISTS submissions (
-            submission_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT NOT NULL,
-            agent_id TEXT NOT NULL,
-            device TEXT NOT NULL,
-            outcome TEXT NOT NULL,
-            result_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(task_id) REFERENCES tasks(task_id)
-        );
-        """
-    )
+    # executescript() would commit a transaction started by the caller.
+    for statement in _SCHEMA_STATEMENTS:
+        conn.execute(statement)
     create_indexes(conn)
     conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
-    conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('agenthub_version',?)", (VERSION,))
-    conn.commit()
+    _stamp_runtime(conn)
+
+
+def _stamp_runtime(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "INSERT INTO metadata(key,value) VALUES('agenthub_version',?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
+        (VERSION,),
+    )
+
+
+def _state_layout(conn: sqlite3.Connection) -> int | None:
+    tables = dict(conn.execute(
+        "SELECT name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
+    ))
+    actual = _detect_schema(conn)
+    if not tables and not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1"
+    ).fetchone():
+        return None
+    if "metadata" in tables and set(_columns(conn, "metadata")) != {"key", "value"}:
+        raise HubError("state.migration", tr("err.migration.unknown_table"))
+    version = read_schema_version(conn)
+    if version not in (None, 4, SCHEMA_VERSION):
+        raise HubError("state.migration", tr("err.migration.unsupported_newer", version=version, supported=SCHEMA_VERSION))
+    complete = _SCHEMA_TABLES.keys() <= tables.keys() and all(
+        columns <= set(_columns(conn, name))
+        for name, columns in _SCHEMA_COLUMNS.items() if name != "tasks" or actual == SCHEMA_VERSION
+    )
+    if actual == 4 and version in (None, 4) and complete:
+        return 4
+    if actual == SCHEMA_VERSION and version in (None, SCHEMA_VERSION):
+        if complete:
+            return SCHEMA_VERSION
+        expected = list(_SCHEMA_TABLES)
+        if list(tables) == expected[:len(tables)] and all(
+            _normalized_sql(sql) == _normalized_sql(_SCHEMA_TABLES[name])
+            for name, sql in tables.items()
+        ) and not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('trigger','view','index') AND name NOT LIKE 'sqlite_%' LIMIT 1"
+        ).fetchone() and all(
+            not conn.execute(f"SELECT 1 FROM {name} LIMIT 1").fetchone()
+            for name in tables if name != "metadata"
+        ) and all(
+            row[0] in {"schema_version", "agenthub_version"} for row in conn.execute("SELECT key FROM metadata")
+        ):
+            # contract_json in the exact tasks DDL identifies the interrupted v5 initialization.
+            return None
+    raise HubError("state.migration", tr("err.migration.unknown_table"))
+
+
+def _normalized_sql(sql: str) -> str:
+    return re.sub(r"\s+", " ", sql.strip()).casefold()
 
 
 def _backup_path(path: Path) -> Path:
@@ -196,13 +259,20 @@ def _backup_path(path: Path) -> Path:
 
 def backup_database(path: Path) -> Path:
     target = _backup_path(path)
-    source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
-    destination = sqlite3.connect(target)
-    try:
-        source.backup(destination)
-    finally:
-        destination.close()
-        source.close()
+    with tempfile.TemporaryDirectory(prefix=".agenthub-backup-", dir=path.parent) as temp:
+        staged = Path(temp) / target.name
+        source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+        try:
+            destination = sqlite3.connect(staged)
+            try:
+                source.backup(destination)
+                if destination.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                    raise HubError("state.migration", tr("err.migration.unknown_table"))
+            finally:
+                destination.close()
+        finally:
+            source.close()
+        staged.replace(target)
     return target
 
 
@@ -269,7 +339,7 @@ def migrate_v4_to_v5(conn: sqlite3.Connection, path: Path) -> dict[str, Any] | N
     conn.execute("PRAGMA foreign_keys=OFF")
     try:
         conn.execute("BEGIN IMMEDIATE")
-        version = read_schema_version(conn) or _detect_schema(conn)
+        version = _state_layout(conn)
         if version == SCHEMA_VERSION:
             conn.rollback()
             return None
@@ -377,25 +447,28 @@ def migrate_v4_to_v5(conn: sqlite3.Connection, path: Path) -> dict[str, Any] | N
 
 
 def prepare_database(conn: sqlite3.Connection, path: Path) -> dict[str, Any] | None:
-    version = read_schema_version(conn)
-    if version is None:
-        version = _detect_schema(conn)
-    if version is None:
-        create_schema(conn)
-        return None
-    if version == SCHEMA_VERSION:
-        conn.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        create_indexes(conn)
-        conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
-        conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('agenthub_version',?)", (VERSION,))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        version = _state_layout(conn)
+        if version is None:
+            create_schema(conn)
+        elif version == SCHEMA_VERSION:
+            create_indexes(conn)
+            conn.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+            _stamp_runtime(conn)
         conn.commit()
-        return None
-    if version == 4:
-        return migrate_v4_to_v5(conn, path)
-    raise HubError(
-        "state.migration",
-        tr("err.migration.unsupported_newer", version=version, supported=SCHEMA_VERSION),
-    )
+    except Exception:
+        conn.rollback()
+        raise
+    migration = migrate_v4_to_v5(conn, path) if version == 4 else None
+    if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+        try:
+            conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        except sqlite3.OperationalError as exc:
+            # Another first opener can hold a transaction during this optional switch.
+            if str(exc) != "database is locked":
+                raise
+    return migration
 
 
 def record(

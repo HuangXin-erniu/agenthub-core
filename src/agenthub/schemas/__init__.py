@@ -7,6 +7,7 @@ import re
 from importlib import resources
 from typing import Any
 
+from .. import config, contracts
 from ..errors import HubError
 from ..i18n import tr
 
@@ -70,7 +71,7 @@ def _matches_type(value: Any, expected: str) -> bool:
     if expected == "boolean":
         return isinstance(value, bool)
     if expected == "integer":
-        return type(value) is int
+        return type(value) is int or (type(value) is float and value.is_integer())
     if expected == "number":
         return (type(value) is int) or (type(value) is float and math.isfinite(value))
     if expected == "null":
@@ -92,11 +93,13 @@ def _resolve_ref(ref: str, root: dict[str, Any]) -> dict[str, Any]:
 
 def validate_value(
     value: Any,
-    schema: dict[str, Any],
+    schema: dict[str, Any] | bool,
     *,
     root: dict[str, Any] | None = None,
     path: str = "$",
 ) -> list[str]:
+    if isinstance(schema, bool):
+        return [] if schema else [f"{path}: property is not accepted"]
     root_schema = root or schema
     if "$ref" in schema:
         target = _resolve_ref(str(schema["$ref"]), root_schema)
@@ -192,7 +195,24 @@ def validate_value(
 def validate_document(name: str, data: Any) -> dict[str, Any]:
     canonical = resolve_schema_name(name)
     schema = load_schema(canonical)
-    errors = validate_value(data, schema)
+    try:
+        if canonical == "project-config":
+            config.validate_config(data, offline=True)
+        elif canonical in {"task-contract", "checkpoint", "submission"} and isinstance(data, dict):
+            if canonical == "task-contract":
+                contracts.validate_contract_fields(data)
+            elif canonical == "checkpoint":
+                contracts.validate_checkpoint_fields(data)
+            else:
+                contracts.validate_submission_fields(data)
+        else:
+            errors = validate_value(data, schema)
+            if errors:
+                raise HubError("contract.invalid", "; ".join(errors[:5]), details={"errors": errors})
+    except HubError as exc:
+        errors = (exc.details or {}).get("errors", [exc.message])
+    else:
+        errors = []
     if errors:
         raise HubError(
             "contract.invalid",

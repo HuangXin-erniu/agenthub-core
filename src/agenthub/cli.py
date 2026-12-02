@@ -234,11 +234,12 @@ def dispatch(
     raise HubError("input.invalid", tr("err.input.unknown_command", command=args.command))
 
 
-def run(argv: list[str] | None = None) -> int:
+def run(argv: list[str] | None = None, *, authority_rpc: bool = False) -> int:
     global _LAST_OPTIONS
     _configure_stdio()
-    expanded_argv = contracts.expand_at_files(list(argv if argv is not None else sys.argv[1:]))
-    args = parser().parse_args(expanded_argv)
+    raw_argv = list(argv if argv is not None else sys.argv[1:])
+    command_parser = parser()
+    args = command_parser.parse_args(raw_argv)
     lang = resolve_lang(getattr(args, "lang", None))
     options = render.RenderOptions(
         text_mode=bool(getattr(args, "text", False)),
@@ -312,7 +313,7 @@ def run(argv: list[str] | None = None) -> int:
             if rpc_compact:
                 forwarded.append("--compact")
             forwarded.extend(suffix)
-            return run(forwarded)
+            return run(forwarded, authority_rpc=True)
 
         device = args.device
         session = contracts.session_value(args.session)
@@ -321,16 +322,32 @@ def run(argv: list[str] | None = None) -> int:
         if device not in config["devices"]:
             raise HubError("identity.device", tr("err.identity.unknown_device", device=device))
 
+        expanded_argv = contracts.expand_at_files(raw_argv, allow_files=not authority_rpc)
+        if expanded_argv != raw_argv:
+            args = command_parser.parse_args(expanded_argv)
+
         if not args.local and device != config["state_authority"]["host"] and config.get("remote", {}).get("enabled"):
-            return rpc.proxy_to_authority(
-                config,
-                device,
-                expanded_argv,
-                session,
-                bool(args.text),
-                lang=args.lang,
-                compact=bool(args.compact),
-            )
+            try:
+                return rpc.proxy_to_authority(
+                    config,
+                    device,
+                    expanded_argv,
+                    session,
+                    bool(args.text),
+                    lang=lang,
+                    compact=bool(args.compact),
+                )
+            except FileNotFoundError as exc:
+                if args.command != "doctor":
+                    raise
+                data = {
+                    "ok": False, "project": config["project_id"], "warnings": [],
+                    "summary": {"pass": 0, "warn": 0, "fail": 1},
+                    "checks": [{"id": "remote.ssh", "status": "fail", "message": str(exc),
+                                "remediation": "Install or configure OpenSSH"}],
+                }
+                render.emit_success("doctor", data, options)
+                return 0
 
         if args.command == "doctor":
             doctor_config = config
@@ -342,6 +359,7 @@ def run(argv: list[str] | None = None) -> int:
                 args.agent,
                 device,
                 check_remote=bool(args.check_remote),
+                authority_rpc=authority_rpc,
             )
             render.emit_success("doctor", data, options)
             return 0

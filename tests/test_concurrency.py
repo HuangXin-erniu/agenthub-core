@@ -238,6 +238,34 @@ class ConcurrencyTests(HubFixture):
         shown = self.call("--device", "authority", "show", "worker_a", "T-1")
         self.assertIsNone(shown["task"]["checkpoint"])
 
+    def test_prune_reads_tasks_after_obtaining_its_write_transaction(self):
+        from agenthub import db, lifecycle
+
+        self.decide()
+        config = hub.load_config(self.config)
+        conn = db.connect(self.state)
+        fixture = self
+
+        class InterleavedConnection:
+            def execute(self, sql, *args):
+                if sql == "BEGIN IMMEDIATE":
+                    fixture.post("T-1")
+                    fixture.claim("T-1")
+                return conn.execute(sql, *args)
+
+            def commit(self):
+                return conn.commit()
+
+            def rollback(self):
+                return conn.rollback()
+
+        try:
+            result = lifecycle.do_prune(InterleavedConnection(), config, "admin_agent", "client_primary", True)
+        finally:
+            conn.close()
+        self.assertEqual(result["removed"], 0)
+        self.assertTrue(self.worktree("T-1").is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

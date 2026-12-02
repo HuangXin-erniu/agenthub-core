@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
 import unittest
 from unittest import mock
 
-from support import HubFixture, git, hub
+from support import HubFixture, git, hub, init_repository
 
 
 class IntegrityTests(HubFixture):
@@ -170,6 +172,66 @@ class IntegrityTests(HubFixture):
             with self.assertRaises(hub.HubError):
                 self.post(self.packet("TASK-002", chain_id="CHN-0002"))
         self.post(self.packet("TASK-002", chain_id="CHN-0002"))
+
+    def test_claim_rejects_independent_git_repository_at_task_path(self):
+        self.decide()
+        self.post()
+        path = self.worktree("T-1")
+        init_repository(path)
+        git(path, "switch", "-qc", "agenthub/T-1")
+        error = self.call_error("--device", "authority", "claim", "worker_a", "T-1")
+        self.assertEqual(error.code, "git.error")
+        self.assertEqual(self.call("--device", "authority", "show", "worker_a", "T-1")["task"]["status"], "ready")
+
+    @unittest.skipUnless(os.name == "nt", "Windows case folding")
+    def test_literal_path_overlap_uses_windows_submission_rules(self):
+        self.decide()
+        self.post(self.packet("T-1", allowed_paths=["Docs/readme.md"], allow_path_overlap=False))
+        error = self.call_error(
+            "--device", "client_primary", "post", "admin_agent", "--spec",
+            json.dumps(self.packet("T-2", allowed_paths=["docs/README.md"], allow_path_overlap=False)),
+        )
+        self.assertEqual(error.code, "path.overlap")
+
+    def test_remote_at_file_is_expanded_and_sent_once_through_stdin(self):
+        self.remote_config(enabled=True)
+        file = self.root / "packet.json"
+        payload = self.packet(objective="测" * 3000)
+        file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        with mock.patch.object(hub.subprocess, "run") as run:
+            run.return_value.returncode = 255
+            code = hub.run(["--config", str(self.config), "--device", "client_primary",
+                            "post", "admin_agent", f"--spec=@{file}"])
+        self.assertEqual(code, 255)
+        run.assert_called_once()
+        self.assertIn("-T", run.call_args.args[0])
+        self.assertEqual(json.loads(json.loads(run.call_args.kwargs["input"])["argv"][2].split("=", 1)[1]), payload)
+        self.assertFalse(self.state.exists())
+
+    @unittest.skipUnless(os.name == "nt", "real Windows cmd launcher")
+    def test_windows_launcher_with_spaces_inherits_stdin(self):
+        import sys
+
+        root = self.root / "authority path"
+        root.mkdir()
+        (root / "launcher script.cmd").write_text(
+            f'@echo off\n"{sys.executable}" -c "import sys; print(len(sys.stdin.buffer.read()))"\n',
+            encoding="utf-8",
+        )
+        config = {"remote": {"ssh_host": "fixture", "project_root": str(root),
+                             "shell": "windows_cmd", "launcher": "launcher script.cmd"}}
+        run = subprocess.run
+        result = None
+
+        def launch(command, **kwargs):
+            nonlocal result
+            result = run(command[-1], input=kwargs["input"], capture_output=True, check=False)
+            return result
+
+        with mock.patch.object(hub.subprocess, "run", side_effect=launch):
+            code = hub.proxy_to_authority(config, "client", ["post", "admin", "z" * 9000], None, False)
+        self.assertEqual(code, 0, result.stderr)
+        self.assertGreater(int(result.stdout), 9000)
 
 
 if __name__ == "__main__":

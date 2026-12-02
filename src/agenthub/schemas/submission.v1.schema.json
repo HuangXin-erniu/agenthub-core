@@ -8,6 +8,8 @@
       "additionalProperties": true,
       "required": ["outcome", "summary", "commit", "tests", "evidence"],
       "properties": {
+        "diff_stats": false,
+        "gates": false,
         "outcome": { "type": "string", "const": "completed" },
         "summary": { "type": "string", "minLength": 1, "maxLength": 4000 },
         "commit": { "type": "string", "pattern": "^[0-9a-fA-F]{7,64}$" },
@@ -34,6 +36,8 @@
       "additionalProperties": true,
       "required": ["outcome", "summary", "blocker", "decision_needed"],
       "properties": {
+        "diff_stats": false,
+        "gates": false,
         "outcome": { "type": "string", "const": "blocked" },
         "summary": { "type": "string", "minLength": 1, "maxLength": 4000 },
         "blocker": { "type": "string", "minLength": 1, "maxLength": 4000 },

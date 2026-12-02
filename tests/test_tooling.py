@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,7 +63,7 @@ class ToolingTests(HubFixture):
         audit = _load_audit()
         with tempfile.TemporaryDirectory() as iso_tmp:
             iso = Path(iso_tmp)
-            for rel in ("agent_hub.py", "scripts/deploy_project.py", "scripts/smoke_project.py",
+            for rel in ("agent_hub.py", "scripts/deploy_project.py", "scripts/deploy_worker.py", "scripts/smoke_project.py",
                         "scripts/check_release.py", "scripts/audit_agenthub.py",
                         "templates/project.example.json", "CHANGELOG.md"):
                 dst = iso / rel
@@ -85,10 +86,13 @@ class ToolingTests(HubFixture):
         res = self.cli(
             "init-project", "demo-remote", "--dir", str(remote_dir),
             "--mode", "remote", "--ssh-host", "gpu-box", "--shell", "posix_sh",
-            "--repo", str(self.repo), config=False,
+            "--repo", "/srv/demo", config=False,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         cfg = hub.load_config(remote_dir / "project.json")
+        self.assertEqual(cfg["execution"]["repository"], "/srv/demo")
+        self.assertEqual(cfg["state_authority"]["database"], "/srv/demo/.agenthub/state.db")
+        self.assertEqual(cfg["deployment"]["managed_files"][0]["source"], "../../agent_hub.py")
         self.assertTrue(cfg["remote"]["enabled"])
         self.assertEqual(cfg["deployment"]["adapter"], "ssh_atomic_posix")
         self.assertTrue((remote_dir / "agenthub.sh").is_file())
@@ -150,11 +154,22 @@ class ToolingTests(HubFixture):
         checks = {c["id"]: c for c in data["checks"]}
         self.assertEqual(checks["remote.ssh"]["status"], "pass")
 
+    def test_doctor_reports_missing_git_and_reuses_rpc_connection(self):
+        cfg = self.config_value()
+        cfg["remote"] = {"enabled": True, "shell": "posix_sh", "ssh_host": "fixture", "launcher": "launcher.sh"}
+        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError("fixture git")) as run:
+            data = hub.do_doctor(cfg, self.config, "admin_agent", "client_primary",
+                                 check_remote=True, authority_rpc=True)
+        checks = {item["id"]: item["status"] for item in data["checks"]}
+        self.assertEqual(checks["runtime.git"], "fail")
+        self.assertEqual(checks["remote.ssh"], "pass")
+        run.assert_called_once()
+
     def test_python_module_entrypoint_executes(self):
         env = dict(os.environ)
         env["PYTHONPATH"] = str(ROOT / "src")
         proc = subprocess.run(
-            ["python", "-m", "agenthub", "--version"],
+            [sys.executable, "-m", "agenthub", "--version"],
             env=env,
             capture_output=True,
             text=True,

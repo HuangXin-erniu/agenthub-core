@@ -1,218 +1,247 @@
-"""Deployment ordering and package expansion tests for the release tooling."""
+"""Behavioral tests for the deployment controller and authority worker."""
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib.util
+import io
+import json
+import os
+import sqlite3
 import subprocess
+import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def load(name, relative):
-    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     assert spec.loader
     spec.loader.exec_module(module)
     return module
 
 
-deploy = load("deploy_runtime", "scripts/deploy_project.py")
-
-ROOT_PATH = "authority/project"
-STAGING = ROOT_PATH + "/.agenthub/" + deploy.STAGING_NAME
-PREVIOUS = ROOT_PATH + "/.agenthub/" + deploy.PREVIOUS_NAME
-LEGACY_PREVIOUS = ROOT_PATH + "/.agenthub/" + deploy.LEGACY_PREVIOUS_NAME
-LAUNCHER = ".agenthub/agenthub.sh"
-
-
-def entries_fixture() -> list[dict[str, str]]:
-    """Managed files including nested package schemas."""
-    return [
-        {"stage": "00-agent_hub.py", "source": "agent_hub.py",
-         "destination": ".agenthub/agent_hub.py", "sha256": "a" * 64},
-        {"stage": "01-agenthub__init__.py", "source": "src/agenthub/__init__.py",
-         "destination": ".agenthub/agenthub/__init__.py", "sha256": "d" * 64},
-        {"stage": "02-project.json", "source": "project.json",
-         "destination": ".agenthub/project.json", "sha256": "b" * 64},
-        {"stage": "03-agenthub.sh", "source": "agenthub.sh",
-         "destination": LAUNCHER, "sha256": "c" * 64},
-    ]
-
-
-def posix_activation() -> str:
-    return deploy.activation_script(
-        ROOT_PATH, STAGING, PREVIOUS, entries_fixture(), False,
-        ROOT_PATH + "/state/agenthub.db", LAUNCHER,
-        ".agenthub/agent_hub.py", ".agenthub/project.json",
-    )
-
-
-def windows_activation() -> str:
-    return deploy.activation_script_windows(
-        ROOT_PATH, ROOT_PATH + "\\.agenthub\\" + deploy.STAGING_NAME,
-        ROOT_PATH + "\\.agenthub\\" + deploy.PREVIOUS_NAME,
-        entries_fixture(), False, ROOT_PATH + "\\state\\agenthub.db",
-        LAUNCHER, ".agenthub/agent_hub.py", ".agenthub/project.json",
-    )
-
-
-def line_of(lines: list[str], predicate, last: bool = False) -> int:
-    hits = [index for index, line in enumerate(lines) if predicate(line)]
-    if not hits:
-        raise AssertionError("no line matched")
-    return hits[-1] if last else hits[0]
+deploy = load("deploy_project")
+worker = load("deploy_worker")
 
 
 class DeployScriptTests(unittest.TestCase):
-    def test_activation_verifies_every_file_before_replacing_any(self):
-        lines = posix_activation().splitlines()
-        last_check = line_of(lines, lambda line: "sha256sum" in line and "hash mismatch" in line, last=True)
-        first_move = line_of(lines, lambda line: line.strip().startswith("mv -f"))
-        self.assertLess(last_check, first_move)
-        self.assertEqual(lines[0], "set -eu")
-        for entry in entries_fixture():
-            self.assertIn(f"hash mismatch: {entry['stage']}", posix_activation())
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="agenthub-deploy-tests-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.state = self.root / "state.db"
+        self.meta = self.root / ".agenthub"
+        self.launcher = "nested/launcher.sh"
+        self.entries = [
+            {"stage": "00-launcher.sh", "destination": self.launcher,
+             "sha256": hashlib.sha256(b"new launcher").hexdigest()},
+            {"stage": "01-runtime.py", "destination": "nested/pkg/runtime.py",
+             "sha256": hashlib.sha256(b"new runtime").hexdigest()},
+        ]
+        self.request = {
+            "root": str(self.root), "state": str(self.state), "entries": self.entries,
+            "launcher": self.launcher, "hub": "", "config": "", "require_idle": False,
+            "generation": uuid.uuid4().hex,
+        }
 
-    def test_activation_makes_the_launcher_executable_before_moving_it(self):
-        lines = posix_activation().splitlines()
-        chmod = line_of(lines, lambda line: line.startswith("chmod 755") and deploy.STAGING_NAME in line)
-        first_move = line_of(lines, lambda line: line.strip().startswith("mv -f"))
-        self.assertLess(chmod, first_move)
-        self.assertIn(f"chmod 755 -- {STAGING}/03-agenthub.sh", posix_activation())
+    def prepared(self, invalid=False):
+        stage = Path(worker.execute({**self.request, "operation": "prepare"})["stage"])
+        (stage / "00-launcher.sh").write_bytes(b"new launcher")
+        (stage / "01-runtime.py").write_bytes(b"corrupt" if invalid else b"new runtime")
+        return stage
 
-    def test_activation_keeps_the_generation_it_replaces(self):
-        lines = posix_activation().splitlines()
-        keep = [index for index, line in enumerate(lines) if line.startswith("[ -f ") and "cp -f --" in line]
-        first_move = line_of(lines, lambda line: line.strip().startswith("mv -f"))
-        self.assertEqual(len(keep), len(entries_fixture()))
-        self.assertLess(max(keep), first_move)
-        self.assertIn(f"cp -f -- {ROOT_PATH}/.agenthub/agent_hub.py {PREVIOUS}/00-agent_hub.py", posix_activation())
+    def live_launcher(self, data=b"old launcher"):
+        target = self.root / self.launcher
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target
 
-    def test_activation_creates_nested_package_directories_before_moving(self):
-        lines = posix_activation().splitlines()
-        mkdir_line = line_of(lines, lambda line: line.startswith("mkdir -p") and ".agenthub/agenthub" in line)
-        first_move = line_of(lines, lambda line: line.strip().startswith("mv -f"))
-        self.assertLess(mkdir_line, first_move)
+    def test_activation_hashes_all_files_before_replacing_and_retains_old_backup(self):
+        target = self.live_launcher()
+        previous = self.meta / worker.PREVIOUS
+        previous.mkdir(parents=True)
+        copy = previous / "00-launcher.sh"
+        copy.write_bytes(b"older")
+        stage = self.prepared(invalid=True)
+        self.assertTrue(stage.is_dir())
+        self.assertEqual(copy.read_bytes(), b"older")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            worker.execute({**self.request, "operation": "deploy"})
+        self.assertEqual(target.read_bytes(), b"old launcher")
+        self.assertEqual(copy.read_bytes(), b"older")
 
-    def test_activation_restores_the_previous_generation_when_the_self_check_fails(self):
-        script = posix_activation()
-        self.assertIn("restoring the previous generation", script)
-        self.assertIn("self-check ok", deploy.self_check_code("/root/agent_hub.py", "/root/project.json"))
-        failure = script.split("restoring the previous generation", 1)[1]
-        self.assertIn(f"cp -f -- {PREVIOUS}/00-agent_hub.py", failure)
-        self.assertIn("chmod 755", failure)
-        self.assertIn("exit 1", failure)
-        self.assertLess(script.index("restoring the previous generation"), script.index(f"rm -rf -- {STAGING}"))
+    def test_deploy_verify_and_rollback_restore_absent_files(self):
+        launcher = self.live_launcher()
+        self.prepared()
+        remote = {"shell": "windows_cmd", "ssh_host": "fixture"}
+        deployed = deploy.call_worker({**self.request, "operation": "deploy"}, remote, True)
+        self.assertIn("staging-previous", deployed["previous_generation"])
+        self.assertEqual(launcher.read_bytes(), b"new launcher")
+        if os.name != "nt":
+            self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+        result = worker.execute({**self.request, "operation": "verify"})
+        self.assertTrue(all(file["match"] for file in result["files"]))
+        worker.execute({**self.request, "operation": "rollback", "generation": uuid.uuid4().hex})
+        self.assertEqual(launcher.read_bytes(), b"old launcher")
+        self.assertFalse((self.root / "nested/pkg/runtime.py").exists())
 
-    def test_verify_script_only_reads(self):
-        script = deploy.verify_script(ROOT_PATH, entries_fixture())
-        self.assertEqual(len(script.splitlines()), len(entries_fixture()))
-        for forbidden in ("mv ", "cp ", "rm ", "chmod", ">"):
-            self.assertNotIn(forbidden, script)
-        self.assertTrue(all(line.startswith("sha256sum ") for line in script.splitlines()))
+    def test_self_check_runs_deployed_package_and_config(self):
+        entries = deploy.load_entries(ROOT / "templates", {"deployment": {"managed_files": [
+            {"source": "../agent_hub.py", "destination": ".agenthub/agent_hub.py"},
+        ]}})
+        config = json.dumps({
+            "schema_version": 1, "project_id": "fixture", "devices": {"host": {}},
+            "agents": {"worker": {"roles": ["executor"], "devices": ["host"]}},
+            "state_authority": {"host": "host", "database": str(self.state)},
+            "execution": {"repository": str(self.root), "worktree_root": str(self.root / "worktrees")},
+        }).encode("utf-8")
+        registration = {"stage": "99-project.json", "destination": ".agenthub/project.json",
+                        "sha256": hashlib.sha256(config).hexdigest()}
+        request = {**self.request, "hub": ".agenthub/agent_hub.py", "config": registration["destination"],
+                   "entries": [*[{key: value for key, value in entry.items() if key != "source"}
+                                 for entry in entries], registration]}
+        stage = Path(worker.execute({**request, "operation": "prepare"})["stage"])
+        for entry in entries:
+            (stage / str(entry["stage"])).write_bytes(Path(entry["source"]).read_bytes())
+        (stage / registration["stage"]).write_bytes(config)
+        result = worker.execute({**request, "operation": "deploy"})
+        self.assertTrue(result["self_check"].startswith("self-check ok "))
+        self.assertFalse(self.state.exists())
 
-    def test_rollback_restores_from_retained_or_legacy_previous_generation(self):
-        script = deploy.rollback_script(
-            ROOT_PATH, PREVIOUS, entries_fixture(), LAUNCHER,
-            ".agenthub/agent_hub.py", ".agenthub/project.json",
-            legacy_previous=LEGACY_PREVIOUS,
-        )
-        self.assertIn("no retained generation to roll back to", script)
-        self.assertIn(LEGACY_PREVIOUS, script)
-        self.assertIn(f"cp -f -- {PREVIOUS}/00-agent_hub.py {ROOT_PATH}/.agenthub/agent_hub.py", script)
-        self.assertNotIn("staging/", script.replace(PREVIOUS, "").replace(LEGACY_PREVIOUS, ""))
-        self.assertIn("self-check ok", script)
+    def test_self_check_failure_restores_old_files_and_absent_paths(self):
+        launcher = self.live_launcher()
+        self.prepared()
+        with mock.patch.object(worker, "self_check", side_effect=RuntimeError("incompatible")):
+            with self.assertRaisesRegex(RuntimeError, "incompatible"):
+                worker.execute({**self.request, "operation": "deploy"})
+        self.assertEqual(launcher.read_bytes(), b"old launcher")
+        self.assertFalse((self.root / "nested/pkg/runtime.py").exists())
+        journal = json.loads((self.meta / worker.JOURNAL).read_text(encoding="utf-8"))
+        self.assertIsNone(journal["previous"])
+        self.assertIsNone(journal["pending"])
 
-    def test_windows_builders_mirror_the_same_ordering(self):
-        lines = windows_activation().splitlines()
-        last_check = line_of(lines, lambda line: "Get-FileHash" in line and "throw" in line, last=True)
-        first_move = line_of(lines, lambda line: line.strip().startswith("Move-Item -Force (Join-Path $staging"))
-        self.assertLess(last_check, first_move)
-        self.assertIn("restoring the previous generation", "\n".join(lines))
-        verify = deploy.verify_script_windows(ROOT_PATH, entries_fixture())
-        self.assertIn("Get-FileHash", verify)
-        self.assertNotIn("Move-Item", verify)
-        rollback = deploy.rollback_script_windows(
-            ROOT_PATH, PREVIOUS, entries_fixture(), LAUNCHER,
-            ".agenthub/agent_hub.py", ".agenthub/project.json",
-            legacy_previous=LEGACY_PREVIOUS,
-        )
-        self.assertIn("$previous", rollback)
-        self.assertIn(LEGACY_PREVIOUS, rollback)
-        self.assertIn("no retained generation", rollback)
+    def test_interrupted_activation_recovers_before_next_deploy(self):
+        launcher = self.live_launcher()
+        self.prepared()
+        original = worker.write_temp
 
-    def test_load_entries_auto_expands_agenthub_package_from_shim(self):
-        fake_dir = ROOT / "templates"
-        entries = deploy.load_entries(
-            fake_dir,
-            {
-                "deployment": {
-                    "managed_files": [
-                        {"source": "../agent_hub.py", "destination": ".agenthub/agent_hub.py"},
-                        {"source": "project.example.json", "destination": ".agenthub/project.json"},
-                    ]
-                }
-            },
-        )
-        destinations = {str(e["destination"]) for e in entries}
+        def interrupt(target, data, **kwargs):
+            if target.name == "runtime.py":
+                raise KeyboardInterrupt
+            original(target, data, **kwargs)
+
+        with mock.patch.object(worker, "write_temp", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                worker.execute({**self.request, "operation": "deploy"})
+        self.assertEqual(launcher.read_bytes(), b"new launcher")
+        self.request["generation"] = uuid.uuid4().hex
+        self.prepared(invalid=True)
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            worker.execute({**self.request, "operation": "deploy"})
+        self.assertEqual(launcher.read_bytes(), b"old launcher")
+        self.assertFalse((self.root / "nested/pkg/runtime.py").exists())
+
+    def test_distinct_staging_and_concurrent_deployments(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.live_launcher()
+        request1 = dict(self.request)
+        stage1 = self.prepared()
+        self.request["generation"] = uuid.uuid4().hex
+        stage2 = self.prepared()
+        payload = b"second generation"
+        (stage2 / "00-launcher.sh").write_bytes(payload)
+        request2 = {**self.request, "entries": [
+            {**self.entries[0], "sha256": hashlib.sha256(payload).hexdigest()}, self.entries[1],
+        ]}
+        self.assertNotEqual(stage1, stage2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(worker.execute, {**request1, "operation": "deploy"})
+            second = pool.submit(worker.execute, {**request2, "operation": "deploy"})
+            first.result()
+            second.result()
+        launcher = self.root / self.launcher
+        live = launcher.read_bytes()
+        worker.execute({**self.request, "operation": "rollback", "generation": uuid.uuid4().hex})
+        self.assertEqual({live, launcher.read_bytes()}, {b"new launcher", payload})
+
+    def test_legacy_rollback_requires_a_complete_mapping(self):
+        launcher = self.live_launcher()
+        previous = self.meta / worker.LEGACY
+        previous.mkdir(parents=True)
+        (previous / "00-launcher.sh").write_bytes(b"legacy launcher")
+        request = {**self.request, "operation": "rollback"}
+        with self.assertRaisesRegex(ValueError, "map completely"):
+            worker.execute(request)
+        self.assertEqual(launcher.read_bytes(), b"old launcher")
+        (previous / "01-runtime.py").write_bytes(b"legacy runtime")
+        worker.execute(request)
+        self.assertEqual(launcher.read_bytes(), b"legacy launcher")
+        self.assertEqual((self.root / "nested/pkg/runtime.py").read_bytes(), b"legacy runtime")
+
+    def test_state_is_protected_and_idle_requires_a_successful_query(self):
+        db = sqlite3.connect(self.state)
+        try:
+            db.execute("CREATE TABLE unrelated(value TEXT)")
+        finally:
+            db.close()
+        original = self.state.read_bytes()
+        self.prepared()
+        with self.assertRaisesRegex(RuntimeError, "cannot confirm"):
+            worker.execute({**self.request, "operation": "deploy", "require_idle": True})
+        for name in ("state.db", "state.db-wal", "state.db-shm", "state.db-journal"):
+            with self.assertRaisesRegex(ValueError, "protected"):
+                worker.execute({**self.request, "operation": "verify", "entries": [
+                    {**self.entries[0], "destination": name},
+                ]})
+        self.assertEqual(self.state.read_bytes(), original)
+        with mock.patch.object(deploy, "call_worker") as call:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                deploy.main(["--project", "demo", "--reset-state"])
+            call.assert_not_called()
+
+    def test_load_entries_expands_package_from_shim(self):
+        entries = deploy.load_entries(ROOT / "templates", {"deployment": {"managed_files": [
+            {"source": "../agent_hub.py", "destination": ".agenthub/agent_hub.py"},
+            {"source": "project.example.json", "destination": ".agenthub/project.json"},
+        ]}})
+        destinations = {e["destination"] for e in entries}
         self.assertIn(".agenthub/agent_hub.py", destinations)
         self.assertIn(".agenthub/agenthub/__init__.py", destinations)
         self.assertIn(".agenthub/agenthub/schemas/task-contract.v2.schema.json", destinations)
         self.assertIn(".agenthub/project.json", destinations)
 
-    def test_powershell_quoting_doubles_embedded_quotes(self):
-        self.assertEqual(deploy.ps_quote('a "b" c'), 'a ""b"" c')
-
-    def test_self_check_targets_are_found_by_their_registry_sources(self):
-        project_dir = ROOT / "projects" / "project_Merman"
-        if not (project_dir / "project.json").is_file():
-            project_dir = ROOT / "templates"
-        runtime, deployed_config = deploy.self_check_targets(
-            project_dir,
-            [{"stage": "00", "source": ROOT / "agent_hub.py",
-              "destination": ".agenthub/agent_hub.py", "sha256": "a" * 64},
-             {"stage": "01", "source": project_dir / "project.json",
-              "destination": ".agenthub/project.json", "sha256": "b" * 64}],
-        )
-        self.assertEqual(runtime, ".agenthub/agent_hub.py")
-        self.assertEqual(deployed_config, ".agenthub/project.json")
-        unmatched = deploy.self_check_targets(project_dir, [
-            {"stage": "00", "source": ROOT / "README.md",
-             "destination": ".agenthub/README.md", "sha256": "a" * 64}])
-        self.assertEqual(unmatched, ("", ""))
-
-    def test_inflight_tasks_warn_by_default_and_can_be_required_to_be_idle(self):
-        inflight = [{"task_id": "T-1", "status": "in_progress", "assignee": "worker_a", "claimed_by": "worker_a"}]
-        self.assertEqual(deploy.enforce_idle(None, False), "")
-        self.assertEqual(deploy.enforce_idle([], True), "")
-        self.assertIn("T-1(in_progress)", deploy.enforce_idle(inflight, False))
-        with self.assertRaises(SystemExit):
-            deploy.enforce_idle(inflight, True)
-
-    def test_active_tasks_parses_the_state_query(self):
-        def answer(returncode: int, stdout: str, stderr: str = ""):
-            return subprocess.CompletedProcess([], returncode, stdout, stderr)
-
-        with mock.patch.object(deploy.subprocess, "run", return_value=answer(0, "[]")):
-            self.assertEqual(deploy.active_tasks("authority", "/state.db"), ([], ""))
-        with mock.patch.object(deploy.subprocess, "run", return_value=answer(0, '[{"task_id": "T-1"}]')):
-            tasks, note = deploy.active_tasks("authority", "/state.db")
-            self.assertEqual(tasks, [{"task_id": "T-1"}])
-            self.assertEqual(note, "")
-        with mock.patch.object(deploy.subprocess, "run", return_value=answer(0, "not json")):
-            tasks, note = deploy.active_tasks("authority", "/state.db")
-            self.assertIsNone(tasks)
-            self.assertTrue(note)
-        with mock.patch.object(deploy.subprocess, "run", return_value=answer(0, '{"tasks": []}')):
-            tasks, note = deploy.active_tasks("authority", "/state.db")
-            self.assertIsNone(tasks)
-            self.assertIn("unexpected shape", note)
-        with mock.patch.object(deploy.subprocess, "run", return_value=answer(2, "", "ssh failed")):
-            tasks, note = deploy.active_tasks("authority", "/state.db")
-            self.assertIsNone(tasks)
-            self.assertEqual(note, "ssh failed")
+    def test_ssh_uses_one_scp_call_and_a_short_worker_command(self):
+        entries = [
+            {"stage": "00-README.md", "source": ROOT / "README.md"},
+            {"stage": "01-LICENSE", "source": ROOT / "LICENSE"},
+        ]
+        for shell in ("posix_sh", "windows_cmd"):
+            with self.subTest(shell=shell):
+                remote = {"ssh_host": "fixture", "shell": shell, "ssh_options": ["BatchMode=yes"]}
+                with mock.patch.object(deploy.subprocess, "run") as run:
+                    run.return_value = subprocess.CompletedProcess([], 0, b'{"stage":"ok"}', b"")
+                    deploy.call_worker({**self.request, "operation": "prepare"}, remote, False)
+                    deploy.transfer(entries, "/fixture/staging", remote, False)
+                ssh, scp = run.call_args_list
+                self.assertIn("-T", ssh.args[0])
+                self.assertIn(b'"operation": "prepare"', ssh.kwargs["input"])
+                self.assertLess(len(ssh.args[0][-1]), 200)
+                self.assertEqual(scp.args[0][0], "scp")
+                self.assertEqual(scp.args[0][-1], "fixture:/fixture/staging/")
+                self.assertTrue(scp.args[0][-2].endswith("01-LICENSE"))
+                if shell == "posix_sh" and os.name != "nt":
+                    authority = subprocess.run(
+                        ssh.args[0][-1], shell=True, input=ssh.kwargs["input"],
+                        capture_output=True, check=True,
+                    )
+                    self.assertTrue(Path(json.loads(authority.stdout)["stage"]).is_dir())
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import subprocess
@@ -153,6 +154,39 @@ class MigrationTests(HubFixture):
             conn.close()
         self.assertEqual(checkpoint, "legacy checkpoint")
         self.assertGreaterEqual(events, 1)
+
+    def test_interrupted_initialization_is_atomic_and_can_retry(self):
+        from agenthub import db
+
+        with contextlib.closing(db.connect(self.state)) as conn:
+            conn.set_authorizer(lambda action, name, *args: (
+                sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_CREATE_TABLE and name == "checkpoints"
+                else sqlite3.SQLITE_OK
+            ))
+            with self.assertRaises(sqlite3.Error):
+                db.prepare_database(conn, self.state)
+            self.assertEqual(conn.execute("SELECT name FROM sqlite_master").fetchall(), [])
+        self.assertEqual(self.call("--device", "client_primary", "status", "admin_agent")["tasks"], [])
+
+    def test_empty_exact_v5_prefix_is_completed_on_open(self):
+        from agenthub import db
+
+        with contextlib.closing(sqlite3.connect(self.state)) as conn, conn:
+            for statement in db._SCHEMA_STATEMENTS[:5]:
+                conn.execute(statement)
+        self.call("--device", "client_primary", "status", "admin_agent")
+        with contextlib.closing(sqlite3.connect(self.state)) as conn:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertTrue({"tasks", "checkpoints", "submissions"} <= tables)
+
+    def test_non_agenthub_database_is_not_modified(self):
+        with contextlib.closing(sqlite3.connect(self.state)) as conn, conn:
+            conn.execute("CREATE TABLE unrelated(value TEXT)")
+        original = self.state.read_bytes()
+        error = self.call_error("--device", "client_primary", "status", "admin_agent")
+        self.assertEqual(error.code, "state.migration")
+        self.assertEqual(self.state.read_bytes(), original)
+        self.assertFalse(list(self.root.glob("state.db-*")))
 
 
 if __name__ == "__main__":

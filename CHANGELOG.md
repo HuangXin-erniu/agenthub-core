@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.5.1 — 2026-12-02
+
+### Fixed
+
+- Serialize task ownership checks with worktree cleanup, reject worktrees from other repositories, and reclaim residual branches after verified integration. Keep unregistered worktrees visible in the prune report.
+- Initialize SQLite in one transaction. Repair identifiable empty Schema 5 initialization remnants and reject unrelated or unrecognized databases before changing them.
+- Verify that the current task owns its approved completed submission. Compare lease expiry against the UTC deadline and require a valid timestamp for expired-lease release.
+- Apply the same authority-side case matching to path overlap and submission checks. Verify squash and rebase against the target tree as well as Git integration evidence.
+- Send remote RPC requests over SSH standard input to support long Windows requests and preserve Unicode. Process client `@file` arguments consistently.
+- Retain the previous deployment through failed transfers, serialize activation, and recover interrupted replacement from a journal. Require a successful state query with `--require-idle` and reserve SQLite files for state maintenance.
+- Share offline schema validation with the runtime. Improve missing-program diagnostics and generate authority paths for the selected platform when scaffolding a remote registration.
+
+### Upgrade notes
+
+Upgrade the authority to 2.5.1 before its clients. The new authority continues to accept the older RPC argument format. Configuration Schema 1 and SQLite Schema 5 remain compatible. A deploy, verify or rollback leaves SQLite data untouched. The deployment script rejects `--reset-state`. Legacy backup directories require a complete mapping to the registered destinations before automatic rollback. Git verification can require an audited `--allow-diverged` when conflict edits changed the approved patch.
+
 ## 2.5.0 — 2026-11-30
 
 ### Added

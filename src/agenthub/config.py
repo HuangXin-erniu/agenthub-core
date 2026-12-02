@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .constants import (
@@ -47,7 +47,8 @@ def project_task_limit(config: dict[str, Any]) -> int:
 
 
 def task_limit(config: dict[str, Any], agent: str) -> int:
-    return int(config["agents"].get(agent, {}).get("max_active_tasks", project_task_limit(config)))
+    limit = config["agents"].get(agent, {}).get("max_active_tasks")
+    return project_task_limit(config) if limit is None else int(limit)
 
 
 def max_contract_bytes(config: dict[str, Any]) -> int:
@@ -70,7 +71,7 @@ def _present(execution: dict[str, Any], key: str) -> bool:
     return key in execution and execution[key] is not None
 
 
-def validate_execution_config(execution: dict[str, Any]) -> None:
+def validate_execution_config(execution: dict[str, Any], *, shell: str | None = None, offline: bool = False) -> None:
     legacy_concurrency = execution.get("concurrency")
     if legacy_concurrency is not None:
         if not isinstance(legacy_concurrency, str) or legacy_concurrency not in {
@@ -96,7 +97,7 @@ def validate_execution_config(execution: dict[str, Any]) -> None:
             "config.invalid", tr("err.config.max_contract", ceiling=MAX_CONTRACT_BYTES_CEILING)
         )
     session_policy_value = execution.get("session_policy", "optional")
-    if session_policy_value not in SESSION_POLICIES:
+    if not isinstance(session_policy_value, str) or session_policy_value not in SESSION_POLICIES:
         raise HubError(
             "config.invalid", tr("err.config.session_policy", supported=sorted(SESSION_POLICIES))
         )
@@ -106,8 +107,14 @@ def validate_execution_config(execution: dict[str, Any]) -> None:
             raise HubError("config.invalid", tr("err.config.artifact_root"))
         worktree_root = execution.get("worktree_root")
         if worktree_root:
-            artifacts = Path(artifact_root).expanduser().resolve()
-            worktrees = Path(worktree_root).expanduser().resolve()
+            artifacts: PurePath
+            worktrees: PurePath
+            if offline or (shell == "windows_cmd" and os.name != "nt") or (shell == "posix_sh" and os.name == "nt"):
+                path_type = PureWindowsPath if shell == "windows_cmd" or (shell is None and os.name == "nt") else PurePosixPath
+                artifacts, worktrees = path_type(artifact_root), path_type(worktree_root)
+            else:
+                artifacts = Path(artifact_root).expanduser().resolve()
+                worktrees = Path(worktree_root).expanduser().resolve()
             if artifacts == worktrees or artifacts.is_relative_to(worktrees):
                 raise HubError("config.invalid", tr("err.config.artifact_inside_worktree"))
 
@@ -115,8 +122,16 @@ def validate_execution_config(execution: dict[str, Any]) -> None:
 def load_config(path: Path) -> dict[str, Any]:
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise HubError("config.invalid", tr("err.config.read", path=path, exc=exc)) from exc
+    return validate_config(config)
+
+
+def _path_value(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and "\0" not in value
+
+
+def validate_config(config: Any, *, offline: bool = False) -> dict[str, Any]:
     if not isinstance(config, dict):
         raise HubError("config.invalid", tr("err.config.object"))
     required = {"schema_version", "project_id", "agents", "devices", "state_authority"}
@@ -138,7 +153,9 @@ def load_config(path: Path) -> dict[str, Any]:
     project_id = config.get("project_id")
     if not isinstance(project_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", project_id):
         raise HubError("config.invalid", tr("err.config.project_id"))
-    if not isinstance(config.get("devices"), dict) or not config["devices"]:
+    if not isinstance(config.get("devices"), dict) or not config["devices"] or any(
+        not isinstance(info, dict) for info in config["devices"].values()
+    ):
         raise HubError("config.invalid", tr("err.config.devices_required"))
     if not isinstance(config.get("agents"), dict) or not config["agents"]:
         raise HubError("config.invalid", tr("err.config.agents_required"))
@@ -168,7 +185,7 @@ def load_config(path: Path) -> dict[str, Any]:
                 tr("err.config.unknown_devices", agent_id=agent_id, devices=unknown_devices),
             )
         self_review = info.get("self_review", "allow")
-        if self_review not in SELF_REVIEW_POLICIES:
+        if not isinstance(self_review, str) or self_review not in SELF_REVIEW_POLICIES:
             raise HubError(
                 "config.invalid",
                 tr(
@@ -180,14 +197,17 @@ def load_config(path: Path) -> dict[str, Any]:
         if "self_review" in info and not (has_executor_role(info) and has_review_role(info)):
             raise HubError("config.invalid", tr("err.config.self_review_scope", agent_id=agent_id))
     authority = config.get("state_authority", {})
-    if authority.get("host") not in config["devices"] or not authority.get("database"):
+    host = authority.get("host")
+    if not isinstance(host, str) or host not in config["devices"] or not _path_value(authority.get("database")):
         raise HubError("config.invalid", tr("err.config.authority"))
-    if authority.get("policy") not in {None, "single_authority_local"}:
+    if authority.get("policy") not in (None, "single_authority_local"):
         raise HubError("config.invalid", tr("err.config.authority_policy"))
     execution = config.get("execution", {})
-    if not execution.get("repository") or not execution.get("worktree_root"):
+    if not all(_path_value(execution.get(key)) for key in ("repository", "worktree_root")):
         raise HubError("config.invalid", tr("err.config.execution_required"))
-    validate_execution_config(execution)
+    remote = config.get("remote", {})
+    shell = remote.get("shell")
+    validate_execution_config(execution, shell=shell if isinstance(shell, str) else None, offline=offline)
     limit = project_task_limit(config)
     for agent_id, info in config["agents"].items():
         override = info.get("max_active_tasks")
@@ -211,12 +231,16 @@ def load_config(path: Path) -> dict[str, Any]:
                 "config.invalid",
                 tr("err.config.agent_max_active_exceeds", agent_id=agent_id, limit=limit),
             )
-    remote = config.get("remote", {})
+    if "enabled" in remote and not isinstance(remote["enabled"], bool):
+        raise HubError("config.invalid", tr("err.config.remote_required"))
     if remote.get("enabled"):
-        if not remote.get("ssh_host") or not remote.get("project_root") or not remote.get("launcher"):
+        if not all(_path_value(remote.get(key)) for key in ("ssh_host", "project_root", "launcher")):
             raise HubError("config.invalid", tr("err.config.remote_required"))
-        if remote.get("shell") not in {"windows_cmd", "posix_sh"}:
+        if shell not in ("windows_cmd", "posix_sh"):
             raise HubError("config.invalid", tr("err.config.remote_shell"))
+        options = remote.get("ssh_options", [])
+        if not isinstance(options, list) or not all(_path_value(option) for option in options):
+            raise HubError("config.invalid", tr("err.config.remote_required"))
     naming = config.get("task_naming", {})
     if naming:
         task_pattern = naming.get("task_pattern")
@@ -239,12 +263,17 @@ def load_config(path: Path) -> dict[str, Any]:
     expected_adapter = {
         "windows_cmd": "ssh_atomic_windows",
         "posix_sh": "ssh_atomic_posix",
-    }.get(remote.get("shell"))
+    }.get(shell if isinstance(shell, str) else "")
     if remote.get("enabled") and deployment.get("adapter") != expected_adapter:
         raise HubError(
             "config.invalid", tr("err.config.deployment_adapter", expected=expected_adapter)
         )
     managed = deployment.get("managed_files")
-    if remote.get("enabled") and (not isinstance(managed, list) or not managed):
+    if remote.get("enabled") and (
+        not isinstance(managed, list) or not managed or any(
+            not isinstance(entry, dict) or not all(_path_value(entry.get(key)) for key in ("source", "destination"))
+            for entry in managed
+        )
+    ):
         raise HubError("config.invalid", tr("err.config.deployment_files"))
     return config

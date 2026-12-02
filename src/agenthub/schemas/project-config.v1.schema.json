@@ -8,7 +8,8 @@
     "project_id",
     "devices",
     "agents",
-    "state_authority"
+    "state_authority",
+    "execution"
   ],
   "properties": {
     "schema_version": {
@@ -20,8 +21,8 @@
       "pattern": "^[A-Za-z0-9._-]+$"
     },
     "locale": {
-      "type": "string",
-      "enum": ["en", "zh-CN"]
+      "type": ["string", "null"],
+      "description": "Language name or alias accepted by the AgentHub runtime."
     },
     "devices": {
       "type": "object",

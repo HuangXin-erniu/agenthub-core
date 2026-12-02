@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
-import shlex
 import unittest
 from unittest import mock
 
@@ -85,13 +85,15 @@ class I18nTests(HubFixture):
                 compact=True,
             )
         command = run_mock.call_args.args[0]
-        tokens = shlex.split(command[-1])
-        encoded = tokens[tokens.index("rpc") + 1]
-        payload = json.loads(base64.urlsafe_b64decode(encoded))
+        self.assertIn("-T", command)
+        self.assertTrue(command[-1].endswith("rpc -"))
+        data = run_mock.call_args.kwargs["input"]
+        payload = json.loads(data)
         self.assertEqual(payload["lang"], "zh-CN")
         self.assertTrue(payload["compact"])
         self.assertEqual(payload["argv"], ["status", "worker"])
-        self.assertEqual(hub.rpc_argv(encoded), ("client", None, False, "zh-CN", True, ["status", "worker"]))
+        with mock.patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data))):
+            self.assertEqual(hub.rpc_argv("-"), ("client", None, False, "zh-CN", True, ["status", "worker"]))
 
         legacy = base64.urlsafe_b64encode(
             json.dumps({"device": "client", "session": None, "text": True, "argv": ["next", "worker"]}).encode()

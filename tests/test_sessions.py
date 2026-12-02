@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import base64
 import json
-import shlex
 import sqlite3
 import unittest
 from unittest import mock
@@ -272,12 +270,32 @@ class SessionTests(HubFixture):
                 config, "client", ["--device", "client", "--session", "s1", "next", "worker"], "s1", True,
             )
         command = run.call_args.args[0]
-        tokens = shlex.split(command[-1])
-        payload = json.loads(base64.urlsafe_b64decode(tokens[tokens.index("rpc") + 1]))
+        self.assertTrue(command[-1].endswith("rpc -"))
+        payload = json.loads(run.call_args.kwargs["input"])
         self.assertEqual(payload["device"], "client")
         self.assertEqual(payload["session"], "s1")
         self.assertTrue(payload["text"])
         self.assertEqual(payload["argv"], ["next", "worker"])
+
+    def test_lease_expiry_comparison_and_unknown_timestamp(self):
+        import datetime as dt
+
+        from agenthub import contracts
+
+        class Clock(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 2, 1, 0, 59, 500000, tzinfo=tz)
+
+        row = {"lease_seconds": 60, "last_heartbeat_at": "2026-12-02T01:00:00+00:00"}
+        with mock.patch.object(contracts.dt, "datetime", Clock):
+            lease = contracts.lease_state(row)
+        self.assertFalse(lease["expired"])
+        self.assertEqual(lease["remaining_seconds"], 1)
+        row["last_heartbeat_at"] = "2026-12-02T01:00:00"
+        unknown = contracts.lease_state(row)
+        self.assertIsNone(unknown["expires_at"])
+        self.assertFalse(unknown["expired"])
 
 
 if __name__ == "__main__":
