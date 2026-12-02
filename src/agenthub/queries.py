@@ -37,7 +37,10 @@ def approved_submission(conn: sqlite3.Connection, row: sqlite3.Row) -> sqlite3.R
     submission_id = row["approved_submission_id"]
     if not submission_id:
         return None
-    found = conn.execute("SELECT * FROM submissions WHERE submission_id=?", (submission_id,)).fetchone()
+    found = conn.execute(
+        "SELECT * FROM submissions WHERE submission_id=? AND task_id=? AND outcome='completed'",
+        (submission_id, row["task_id"]),
+    ).fetchone()
     return cast(sqlite3.Row | None, found)
 
 
@@ -47,7 +50,9 @@ def submission_result(row: sqlite3.Row) -> dict[str, Any] | None:
 
 
 def current_submission(conn: sqlite3.Connection, row: sqlite3.Row) -> sqlite3.Row | None:
-    return approved_submission(conn, row) or latest_submission(conn, str(row["task_id"]))
+    if row["status"] in {"approved", "closed"}:
+        return approved_submission(conn, row)
+    return latest_submission(conn, str(row["task_id"]))
 
 
 def current_result(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any] | None:

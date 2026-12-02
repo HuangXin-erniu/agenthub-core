@@ -52,11 +52,14 @@ def lease_state(row: sqlite3.Row) -> dict[str, Any]:
     expired = False
     if seconds and last:
         try:
-            expiry = dt.datetime.fromisoformat(last) + dt.timedelta(seconds=seconds)
-            expires_at = expiry.isoformat()
-            remaining = int((expiry - dt.datetime.now(dt.timezone.utc)).total_seconds())
-            expired = remaining <= 0
-        except ValueError:
+            heartbeat = dt.datetime.fromisoformat(last)
+            if heartbeat.utcoffset() is not None:
+                expiry = heartbeat.astimezone(dt.timezone.utc) + dt.timedelta(seconds=seconds)
+                expires_at = expiry.isoformat()
+                delta = (expiry - dt.datetime.now(dt.timezone.utc)).total_seconds()
+                remaining = math.ceil(delta)
+                expired = delta <= 0
+        except (TypeError, ValueError, OverflowError):
             expires_at = None
     return {
         "last_heartbeat_at": last,
@@ -71,29 +74,41 @@ def read_json_argument(raw: str, label: str, limit: int = MAX_CONTRACT_BYTES) ->
     if raw.startswith("@"):
         try:
             raw = Path(raw[1:]).read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise HubError("input.invalid", tr("err.input.read_at", label=label, exc=exc)) from exc
     if len(raw.encode("utf-8")) > limit:
         raise HubError("contract.budget", tr("err.input.budget", label=label, limit=limit))
     try:
         value = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise HubError("input.invalid", tr("err.input.json_or_at", label=label, exc=exc)) from exc
     if not isinstance(value, dict):
         raise HubError("input.invalid", tr("err.input.json_object", label=label))
     return value
 
 
-def expand_at_files(argv: list[str]) -> list[str]:
+def expand_at_files(argv: list[str], *, allow_files: bool = True) -> list[str]:
     expanded = list(argv)
-    for flag in ("--spec", "--progress", "--result"):
-        if flag in expanded:
-            index = expanded.index(flag) + 1
-            if index < len(expanded) and expanded[index].startswith("@"):
-                try:
-                    expanded[index] = Path(expanded[index][1:]).read_text(encoding="utf-8")
-                except OSError as exc:
-                    raise HubError("input.invalid", tr("err.input.expand_at", flag=flag, exc=exc)) from exc
+    flags = {"--spec", "--progress", "--result"}
+    for index, argument in enumerate(argv):
+        if argument == "--":
+            break
+        flag, equals, value = argument.partition("=")
+        if flag not in flags:
+            continue
+        value_index = index if equals else index + 1
+        if value_index >= len(argv):
+            continue
+        raw = value if equals else argv[value_index]
+        if not raw.startswith("@"):
+            continue
+        if not allow_files:
+            raise HubError("input.invalid", tr("err.input.rpc_shape"))
+        try:
+            contents = Path(raw[1:]).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise HubError("input.invalid", tr("err.input.expand_at", flag=flag, exc=exc)) from exc
+        expanded[value_index] = f"{flag}={contents}" if equals else contents
     return expanded
 
 
@@ -195,6 +210,41 @@ def optional_string_list(value: dict[str, Any], field: str, max_length: int = 50
         if len(item) > max_length:
             raise HubError("contract.invalid", tr("err.contract.list_item_len", field=field, max_length=max_length))
     return result
+
+
+def validate_checkpoint_fields(progress: dict[str, Any]) -> tuple[str, str, list[str]]:
+    summary = required_text(progress, "summary", 1200)
+    next_step = required_text(progress, "next_step", 1200)
+    evidence = progress.get("evidence", [])
+    if not isinstance(evidence, list) or len(evidence) > 20 or any(
+        not isinstance(item, str) or not item.strip() for item in evidence
+    ):
+        raise HubError("contract.invalid", tr("err.contract.checkpoint_evidence"))
+    return summary, next_step, evidence
+
+
+def validate_submission_fields(result: dict[str, Any]) -> tuple[str, str]:
+    outcome = required_text(result, "outcome")
+    if outcome not in {"completed", "blocked"}:
+        raise HubError("contract.invalid", tr("err.contract.outcome"))
+    required_text(result, "summary")
+    if "gates" in result:
+        raise HubError("contract.invalid", tr("err.contract.no_client_gates"))
+    if "diff_stats" in result:
+        raise HubError("contract.invalid", tr("err.contract.no_client_diff_stats"))
+    commit = ""
+    if outcome == "completed":
+        required_list(result, "evidence")
+        required_list(result, "tests")
+        commit = required_text(result, "commit", 80)
+        git_ops.validate_revision(commit, "result.commit")
+    else:
+        required_text(result, "blocker")
+        required_text(result, "decision_needed")
+    raw_gates = result.get("gate_results")
+    if raw_gates is not None and (not isinstance(raw_gates, dict) or not all(finite_number(value) for value in raw_gates.values())):
+        raise HubError("contract.invalid", tr("err.schema.gate_values"))
+    return outcome, commit
 
 
 def finite_number(value: Any) -> bool:
@@ -435,8 +485,10 @@ def verify_artifacts(config: dict[str, Any], artifacts: list[str], label: str) -
 
 
 def validate_task_contract(config: dict[str, Any], raw: str) -> dict[str, Any]:
-    limit = max_contract_bytes(config)
-    spec = read_json_argument(raw, "task_contract", limit)
+    return validate_contract_fields(read_json_argument(raw, "task_contract", max_contract_bytes(config)), config)
+
+
+def validate_contract_fields(spec: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
     unknown = sorted(set(spec) - CONTRACT_FIELDS)
     if unknown:
         raise HubError("contract.invalid", tr("err.contract.unknown_fields", unknown=unknown))
@@ -447,9 +499,10 @@ def validate_task_contract(config: dict[str, Any], raw: str) -> dict[str, Any]:
     title = required_text(spec, "title", 200)
     objective = required_text(spec, "objective")
     assignee = required_text(spec, "assignee", 80)
-    assignee_info = config["agents"].get(assignee, {})
-    if not has_executor_role(assignee_info) or not assignee_info.get("enabled", True):
-        raise HubError("contract.invalid", tr("err.contract.assignee_exec", assignee=assignee))
+    if config is not None:
+        assignee_info = config["agents"].get(assignee, {})
+        if not has_executor_role(assignee_info) or not assignee_info.get("enabled", True):
+            raise HubError("contract.invalid", tr("err.contract.assignee_exec", assignee=assignee))
     decision_key = required_text(spec, "decision_key", 160)
     base_commit = required_text(spec, "base_commit", 80)
     git_ops.validate_revision(base_commit, "base_commit")
@@ -460,7 +513,7 @@ def validate_task_contract(config: dict[str, Any], raw: str) -> dict[str, Any]:
     depends_on = validate_depends_on(spec, task_id)
     gates = validate_gates(spec)
     artifacts = validate_artifacts(spec)
-    if artifacts and not config.get("execution", {}).get("artifact_root"):
+    if artifacts and config is not None and not config.get("execution", {}).get("artifact_root"):
         raise HubError("contract.invalid", tr("err.contract.artifacts_no_root"))
     allow_path_overlap = spec.get("allow_path_overlap", False)
     if not isinstance(allow_path_overlap, bool):
@@ -468,7 +521,7 @@ def validate_task_contract(config: dict[str, Any], raw: str) -> dict[str, Any]:
     priority = spec.get("priority", 50)
     if type(priority) is not int or not 1 <= priority <= 99:
         raise HubError("contract.invalid", tr("err.contract.priority_range"))
-    naming = config.get("task_naming", {})
+    naming = config.get("task_naming", {}) if config is not None else {}
     if naming:
         if not re.fullmatch(naming["task_pattern"], task_id):
             raise HubError(
@@ -482,7 +535,7 @@ def validate_task_contract(config: dict[str, Any], raw: str) -> dict[str, Any]:
                 "contract.invalid",
                 tr("err.contract.chain_pattern", pattern=naming["chain_pattern"], chain_id=chain_id),
             )
-    elif not re.fullmatch(r"[A-Za-z0-9._-]+", task_id):
+    elif config is not None and not re.fullmatch(r"[A-Za-z0-9._-]+", task_id):
         raise HubError("contract.invalid", tr("err.contract.task_id_chars"))
     contract = {
         "id": task_id,
@@ -502,6 +555,9 @@ def validate_task_contract(config: dict[str, Any], raw: str) -> dict[str, Any]:
         "priority": priority,
         "chain_id": chain_id,
     }
+    if config is None:
+        return contract
+    limit = max_contract_bytes(config)
     if len(db.json_dump(contract).encode("utf-8")) > limit:
         raise HubError("contract.budget", tr("err.contract.budget", limit=limit))
     branch = f"agenthub/{task_id}"

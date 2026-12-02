@@ -68,8 +68,11 @@ approved/in_progress -> cancelled (administrator only)
   clears the claim. `review rework` returns the task to `ready`.
 - `close` verifies integration on `--target-branch` according to `--merge-strategy`
   (`ancestor` default, `squash`, or `rebase`, with optional `--allow-diverged` when
-  conflict edits changed the patch), verifies artifacts and removes the worktree.
-- `cancel` and `supersede` preserve history. `prune` reclaims terminal worktrees.
+  Git cannot confirm the approved patch on the target tree), verifies artifacts and removes the worktree.
+  Squash and rebase require both integration evidence and a reverse check of the approved patch
+  against the target commit. Closing requires a completed submission approved for that task.
+- `cancel` and `supersede` preserve history. `prune` reclaims verified terminal worktrees and
+  eligible branches, and reports unregistered worktrees for operator review.
 
 A task keeps at most one active device. Concurrency is bounded by
 `execution.max_active_tasks_per_executor`; only `in_progress` tasks consume a slot.
@@ -289,6 +292,9 @@ Configuration schema is `1`. The canonical keys are:
 
 ## 7. State schema 5
 
+New databases are initialized atomically. An empty, identifiable Schema 5 initialization
+remnant can be completed; unrecognized or populated partial databases require operator recovery.
+
 `tasks` is 26 columns:
 
 ```text
@@ -341,8 +347,8 @@ supported rollback path.
 - `next`/`context` with a session show that session's work first, then unclaimed
   ready work. Without a session they skip session-bound tasks and report them under
   `excluded`.
-- `--lease-minutes` makes expiry visible. Expiry is a warning; nothing is released
-  automatically. An administrator may use `release --if-expired`.
+- `--lease-minutes` makes expiry visible at the recorded UTC deadline. An administrator may
+  use `release --if-expired` when the stored heartbeat proves expiry.
 - `next --available` and `claim` without a task ID take only unclaimed ready work for
   the caller and skip dependency-blocked tasks with a reason.
 
@@ -350,14 +356,16 @@ supported rollback path.
 
 - With remote access enabled, any registered device except `state_authority.host`
   proxies through SSH. `--local` forces local execution.
-- SSH failure returns the SSH exit code and never falls back to a local database.
-- Deployment replaces managed files one by one, automatically expanding `src/agenthub`
-  package files alongside `agent_hub.py`, verifies every hash before the first
-  replacement, retains the replaced generation (`staging-previous`), restores it when
-  the deployed runtime cannot load the deployed configuration, and supports `--verify`
-  and `--rollback` (including one-time fallback to legacy `staging-v23-previous`).
-- Deployment never modifies SQLite state. Back up state separately, especially before
-  a schema change.
+- Remote clients send bounded UTF-8 JSON over SSH standard input. Upgrade the authority
+  before updating its clients. The authority accepts the legacy RPC argument for clients
+  on older releases. An SSH failure returns the SSH exit code without a local retry.
+- Deployment batch-stages the managed files, expanding `src/agenthub` alongside the
+  compatibility shim. It verifies every hash, locks the authority, journals the generation
+  being replaced, and self-checks the installed runtime and configuration before publishing
+  the rollback generation. A later deployment or rollback recovers an interrupted activation.
+  Legacy rollback directories require a complete mapping to the registered destinations.
+- Deployment and rollback protect SQLite state and its companion files. Maintain SQLite
+  separately. `--require-idle` requires a successful state check.
 
 ## 10. Version and documentation policy
 

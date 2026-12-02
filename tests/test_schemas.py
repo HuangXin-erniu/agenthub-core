@@ -65,6 +65,24 @@ class SchemaTests(HubFixture):
                     hub.validate_document(name, invalid_doc)
                 self.assertEqual(raised.exception.code, "contract.invalid")
 
+    def test_schema_validation_uses_runtime_semantics(self):
+        config = self.config_value()
+        config["locale"] = "zh_CN"
+        self.assertTrue(hub.validate_document("project-config", config)["valid"])
+        for host in ("unregistered-fixture", []):
+            config["state_authority"]["host"] = host
+            self.write_config(config)
+            with self.assertRaises(hub.HubError) as runtime:
+                hub.load_config(self.config)
+            self.assertEqual(runtime.exception.code, "config.invalid")
+            with self.assertRaises(hub.HubError):
+                hub.validate_document("project-config", config)
+        for field in ("diff_stats", "gates"):
+            data = {"outcome": "blocked", "summary": "blocked", "blocker": "fixture", "decision_needed": "retry"}
+            data[field] = {}
+            with self.assertRaises(hub.HubError):
+                hub.validate_document("submission", data)
+
 
 if __name__ == "__main__":
     unittest.main()

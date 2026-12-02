@@ -1,7 +1,6 @@
 """Task lifecycle transitions and decision management."""
 from __future__ import annotations
 
-import fnmatch
 import sqlite3
 from pathlib import Path
 from typing import Any, cast
@@ -185,6 +184,8 @@ def do_release(
                 raise HubError("identity.permission", tr("err.identity.release_expired_admin"))
             if not lease["lease_seconds"]:
                 raise HubError("task.state", tr("err.task.state_no_lease"))
+            if lease["expires_at"] is None:
+                raise HubError("state.corrupt", tr("err.state.lease_timestamp"))
             if not lease["expired"]:
                 raise HubError("task.state", tr("err.task.state_lease_active", remaining=lease["remaining_seconds"]))
         if not forced:
@@ -326,13 +327,7 @@ def do_checkpoint(
 ) -> dict[str, Any]:
     contracts.identity(config, agent, device, "checkpoint")
     progress = contracts.read_json_argument(raw, "checkpoint")
-    summary = contracts.required_text(progress, "summary", 1200)
-    next_step = contracts.required_text(progress, "next_step", 1200)
-    evidence = progress.get("evidence", [])
-    if not isinstance(evidence, list) or len(evidence) > 20 or any(
-        not isinstance(item, str) or not item.strip() for item in evidence
-    ):
-        raise HubError("contract.invalid", tr("err.contract.checkpoint_evidence"))
+    summary, next_step, evidence = contracts.validate_checkpoint_fields(progress)
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = db.load_task(conn, task_id)
@@ -445,25 +440,8 @@ def do_submit(
 ) -> dict[str, Any]:
     contracts.identity(config, agent, device, "submit")
     result = contracts.read_json_argument(raw, "submission_result")
-    outcome = contracts.required_text(result, "outcome")
-    if outcome not in {"completed", "blocked"}:
-        raise HubError("contract.invalid", tr("err.contract.outcome"))
-    contracts.required_text(result, "summary")
-    if "gates" in result:
-        raise HubError("contract.invalid", tr("err.contract.no_client_gates"))
-    if "diff_stats" in result:
-        raise HubError("contract.invalid", tr("err.contract.no_client_diff_stats"))
-    commit = ""
-    if outcome == "completed":
-        contracts.required_list(result, "evidence")
-        contracts.required_list(result, "tests")
-        commit = contracts.required_text(result, "commit", 80)
-        git_ops.validate_revision(commit, "result.commit")
-        target = "review"
-    else:
-        contracts.required_text(result, "blocker")
-        contracts.required_text(result, "decision_needed")
-        target = "blocked"
+    outcome, commit = contracts.validate_submission_fields(result)
+    target = "review" if outcome == "completed" else "blocked"
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = db.load_task(conn, task_id)
@@ -497,13 +475,13 @@ def do_submit(
             result["gates"] = evaluated
         stats_summary: dict[str, int] | None = None
         if outcome == "completed":
-            worktree = str(row["worktree_path"])
-            branch = git_ops.git(config, "branch", "--show-current", cwd=worktree)
-            if branch != row["branch"]:
-                raise HubError("git.error", tr("err.git.submit_branch", branch=branch, expected=row["branch"]))
+            worktree = str(git_ops.verify_task_worktree(config, row))
             head = git_ops.git(config, "rev-parse", "HEAD", cwd=worktree)
-            if head != commit:
+            observed_commit = git_ops.git(config, "rev-parse", "--verify", f"{commit}^{{commit}}", cwd=worktree)
+            if head != observed_commit:
                 raise HubError("git.error", tr("err.git.submit_head", commit=commit, head=head))
+            commit = observed_commit
+            result["commit"] = commit
             dirty = git_ops.git(config, "status", "--porcelain", cwd=worktree)
             if dirty:
                 raise HubError("git.error", tr("err.git.submit_dirty"))
@@ -512,8 +490,8 @@ def do_submit(
             changed = git_ops.changed_paths(config, str(row["base_commit"]), commit, worktree)
             allowed = contract.get("allowed_paths", [])
             forbidden = contract.get("forbidden_paths", [])
-            outside = [path for path in changed if not any(fnmatch.fnmatch(path, pattern) for pattern in allowed)]
-            denied = [path for path in changed if any(fnmatch.fnmatch(path, pattern) for pattern in forbidden)]
+            outside = [path for path in changed if not any(git_ops.path_matches(path, pattern) for pattern in allowed)]
+            denied = [path for path in changed if any(git_ops.path_matches(path, pattern) for pattern in forbidden)]
             if outside or denied:
                 raise HubError("path.boundary", tr("err.path.boundary", outside=outside, denied=denied))
             contracts.verify_artifacts(config, contract.get("artifacts", []), f"task {task_id}")
@@ -639,7 +617,7 @@ def do_close(
         row = db.load_task(conn, task_id)
         if row["status"] != "approved":
             raise HubError("task.state", tr("err.task.state_close"))
-        submission = queries.approved_submission(conn, row) or queries.latest_submission(conn, task_id)
+        submission = queries.approved_submission(conn, row)
         if not submission:
             raise HubError("task.state", tr("err.task.state_close_no_submission"))
         result = queries.submission_result(submission) or {}
@@ -660,9 +638,10 @@ def do_close(
         )
         contract = contracts.task_contract(row)
         contracts.verify_artifacts(config, contract.get("artifacts", []), f"task {task_id}")
-        worktree = Path(row["worktree_path"])
+        worktree = git_ops.expected_worktree(config, row)
         branch = str(row["branch"])
         if worktree.exists():
+            git_ops.verify_task_worktree(config, row)
             if git_ops.git(config, "status", "--porcelain", cwd=str(worktree)):
                 raise HubError("git.error", tr("err.git.close_dirty"))
             head = git_ops.git(config, "rev-parse", "HEAD", cwd=str(worktree))
@@ -672,9 +651,10 @@ def do_close(
                 )
             remove_worktree = True
         remove_branch = (
-            branch != target_branch
+            merge_info["patch_verified"] and branch != target_branch
             and bool(git_ops.git(config, "show-ref", "--verify", f"refs/heads/{branch}", check=False))
         )
+        merge_commit = git_ops.target_commit(config, merge_commit, target_branch)
         db.clear_claim(conn, task_id, "closed", db.now())
         detail: dict[str, Any] = {
             "task_commit": task_commit,
@@ -702,7 +682,8 @@ def do_close(
             cleanup_errors.append(f"worktree: {exc}")
     if remove_branch:
         try:
-            git_ops.git(config, "branch", "-d", branch)
+            if not git_ops.remove_verified_branch(config, branch, task_commit, target_branch):
+                cleanup_errors.append(f"branch: {branch} left in place")
         except (HubError, OSError) as exc:
             cleanup_errors.append(f"branch: {exc}")
     warnings = []
@@ -780,59 +761,107 @@ def do_prune(
     contracts.identity(config, agent, device, "prune")
     repository = Path(str(config["execution"]["repository"])).expanduser().resolve()
     root = Path(str(config["execution"]["worktree_root"])).expanduser().resolve()
-    rows = conn.execute("SELECT * FROM tasks").fetchall()
-    by_path = {str(Path(row["worktree_path"]).expanduser().resolve()): row for row in rows}
     report: list[dict[str, Any]] = []
-    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("BEGIN IMMEDIATE" if apply_changes else "BEGIN")
     try:
-        for entry in git_ops.parse_worktree_listing(git_ops.git(config, "worktree", "list", "--porcelain")):
-            resolved = Path(str(entry["path"])).expanduser().resolve()
+        rows = conn.execute("SELECT * FROM tasks").fetchall()
+        by_path = {Path(row["worktree_path"]).absolute(): row for row in rows}
+        entries = git_ops.registered_worktrees(config)
+        for entry in entries:
+            resolved = Path(str(entry["path"])).absolute()
             if resolved == repository:
                 continue
-            row = by_path.get(str(resolved))
+            row = by_path.get(resolved)
             task_id = str(row["task_id"]) if row else None
             status = str(row["status"]) if row else None
             reason = None
-            if row is not None and status not in TERMINAL_STATUSES:
+            if row is None:
+                reason = "not a registered task"
+            elif status not in TERMINAL_STATUSES:
                 reason = f"live task ({status})"
-            elif row is None and not resolved.is_relative_to(root):
-                reason = "not a registered task and outside worktree_root"
-            elif not resolved.exists():
-                reason = "directory is gone; the stale entry is cleared by worktree prune"
+            elif entry.get("locked"):
+                reason = "worktree is locked"
             else:
                 try:
-                    if git_ops.git(config, "status", "--porcelain", cwd=str(resolved)):
-                        reason = "uncommitted changes"
+                    if git_ops.expected_worktree(config, row) != resolved or entry["branch"] != row["branch"]:
+                        reason = "worktree identity differs from the task"
+                    elif resolved.exists():
+                        git_ops.verify_task_worktree(config, row, entries)
+                        if git_ops.git(config, "status", "--porcelain", cwd=str(resolved)):
+                            reason = "uncommitted changes"
                 except HubError:
-                    reason = "git could not read this worktree"
-            action = "skipped" if reason else ("removed" if apply_changes else "would-remove")
+                    reason = "git could not verify this worktree"
             item: dict[str, Any] = {
                 "path": str(resolved),
                 "task_id": task_id,
                 "status": status,
                 "branch": entry["branch"],
-                "action": action,
+                "action": "skipped" if reason else ("removed" if apply_changes else "would-remove"),
             }
             if reason:
                 item["reason"] = reason
             elif apply_changes:
-                git_ops.git(config, "worktree", "remove", str(resolved))
-                branch = entry["branch"]
-                if branch and branch.startswith("agenthub/") and git_ops.git_ok(
-                    config, "show-ref", "--verify", f"refs/heads/{branch}"
-                ):
-                    git_ops.git(config, "branch", "-D", branch)
-                db.record(
-                    conn,
-                    agent,
-                    device,
-                    "worktree.prune",
-                    task_id or str(resolved),
-                    {"path": str(resolved), "branch": branch, "task_id": task_id},
-                )
+                try:
+                    git_ops.git(config, "worktree", "remove", str(resolved))
+                except (HubError, OSError) as exc:
+                    item.update(action="skipped", reason=str(exc))
+                else:
+                    db.record(conn, agent, device, "worktree.prune", str(task_id), {
+                        "path": str(resolved), "branch": entry["branch"], "task_id": task_id,
+                    })
             report.append(item)
-        if apply_changes:
-            git_ops.git(config, "worktree", "prune")
+
+        active_branches = {entry["branch"] for entry in (
+            git_ops.registered_worktrees(config) if apply_changes else entries
+        )}
+        for row in rows:
+            branch = str(row["branch"])
+            if row["status"] != "closed" or branch in active_branches or not branch.startswith("agenthub/"):
+                continue
+            closure = conn.execute(
+                "SELECT detail_json FROM events WHERE entity_id=? AND action='task.close' ORDER BY event_id DESC LIMIT 1",
+                (row["task_id"],),
+            ).fetchone()
+            submission = queries.approved_submission(conn, row)
+            if not closure or not submission:
+                continue
+            detail = db.load_state_json(closure["detail_json"], f"task {row['task_id']} closure")
+            if not isinstance(detail, dict) or detail.get("patch_verified") is not True:
+                continue
+            result = queries.submission_result(submission) or {}
+            commit = result.get("commit")
+            target = detail.get("target_branch")
+            merged = detail.get("merge_commit")
+            if not isinstance(commit, str) or not isinstance(target, str) or not isinstance(merged, str) or target == branch:
+                continue
+            if detail.get("task_commit") != commit:
+                continue
+            if git_ops.git(config, "rev-parse", "--verify", f"refs/heads/{branch}", check=False) != commit:
+                continue
+            if not git_ops.git_ok(config, "merge-base", "--is-ancestor", merged, f"refs/heads/{target}"):
+                continue
+            if detail.get("merge_strategy") in {"squash", "rebase"} and not git_ops.target_contains_patch(
+                config, str(row["base_commit"]), commit, merged
+            ):
+                continue
+            item = {
+                "path": str(row["worktree_path"]), "task_id": row["task_id"],
+                "status": "closed", "branch": branch, "action": "would-remove",
+            }
+            if apply_changes:
+                try:
+                    removed = git_ops.remove_verified_branch(config, branch, commit, target)
+                except (HubError, OSError) as exc:
+                    item.update(action="skipped", reason=str(exc))
+                else:
+                    if removed:
+                        item["action"] = "removed"
+                        db.record(conn, agent, device, "worktree.prune", str(row["task_id"]), {
+                            "path": item["path"], "branch": branch, "task_id": row["task_id"],
+                        })
+                    else:
+                        item.update(action="skipped", reason="branch changed or is in use")
+            report.append(item)
         conn.commit()
     except Exception:
         conn.rollback()

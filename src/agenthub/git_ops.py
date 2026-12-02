@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import sqlite3
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -142,19 +144,27 @@ def glob_prefix_parts(pattern: str) -> list[str]:
     return parts
 
 
+def normalized_git_path(path: str) -> str:
+    return os.path.normcase(path.removeprefix("./")).replace(os.sep, "/")
+
+
+def path_matches(path: str, pattern: str) -> bool:
+    return fnmatch.fnmatchcase(normalized_git_path(path), normalized_git_path(pattern))
+
+
 def path_patterns_overlap(left: str, right: str) -> bool:
     """Conservative test for whether two allowed_paths patterns can match one path."""
-    left = left.removeprefix("./")
-    right = right.removeprefix("./")
+    left = normalized_git_path(left)
+    right = normalized_git_path(right)
     if left == right:
         return True
     left_glob = any(char in left for char in "*?[")
     right_glob = any(char in right for char in "*?[")
     if not left_glob and not right_glob:
         return False
-    if not left_glob and fnmatch.fnmatch(left, right):
+    if not left_glob and fnmatch.fnmatchcase(left, right):
         return True
-    if not right_glob and fnmatch.fnmatch(right, left):
+    if not right_glob and fnmatch.fnmatchcase(right, left):
         return True
     left_parts = glob_prefix_parts(left)
     right_parts = glob_prefix_parts(right)
@@ -171,7 +181,7 @@ def task_worktree_path(config: dict[str, Any], task_id: str) -> str:
         raise HubError("contract.invalid", tr("err.contract.worktree_name", task_id=task_id))
     root = Path(str(root_value)).expanduser().resolve()
     candidate = (root / task_id).resolve()
-    if candidate == root or not candidate.is_relative_to(root):
+    if candidate != root / task_id or candidate.parent != root:
         raise HubError(
             "contract.invalid",
             tr("err.contract.worktree_escape", candidate=candidate, root=root),
@@ -179,17 +189,43 @@ def task_worktree_path(config: dict[str, Any], task_id: str) -> str:
     return str(candidate)
 
 
+def registered_worktrees(config: dict[str, Any]) -> list[dict[str, str | None]]:
+    return parse_worktree_listing(git(config, "worktree", "list", "--porcelain", "-z"))
+
+
+def expected_worktree(config: dict[str, Any], row: sqlite3.Row) -> Path:
+    path = Path(row["worktree_path"]).expanduser().absolute()
+    if path != Path(task_worktree_path(config, str(row["task_id"]))):
+        raise HubError("git.error", tr("err.git.worktree_not_git", path=path))
+    return path
+
+
+def verify_task_worktree(
+    config: dict[str, Any], row: sqlite3.Row, entries: list[dict[str, str | None]] | None = None
+) -> Path:
+    path = expected_worktree(config, row)
+    branch = row["branch"]
+    if entries is None:
+        entries = registered_worktrees(config)
+    if not (path / ".git").is_file() or not any(
+        Path(str(entry["path"])).resolve() == path and entry["branch"] == branch for entry in entries
+    ):
+        raise HubError("git.error", tr("err.git.worktree_not_git", path=path))
+    repository = Path(str(config["execution"]["repository"])).resolve()
+    common = (repository / git(config, "rev-parse", "--git-common-dir")).resolve()
+    worktree_common = (path / git(config, "rev-parse", "--git-common-dir", cwd=str(path))).resolve()
+    if common != worktree_common:
+        raise HubError("git.error", tr("err.git.worktree_not_git", path=path))
+    current = git(config, "branch", "--show-current", cwd=str(path))
+    if current != branch:
+        raise HubError("git.error", tr("err.git.worktree_branch", current=current, expected=branch))
+    return path
+
+
 def ensure_worktree(config: dict[str, Any], row: sqlite3.Row) -> None:
-    path = Path(row["worktree_path"])
+    path = expected_worktree(config, row)
     if path.exists():
-        if not (path / ".git").exists():
-            raise HubError("git.error", tr("err.git.worktree_not_git", path=path))
-        current = git(config, "branch", "--show-current", cwd=str(path))
-        if current != row["branch"]:
-            raise HubError(
-                "git.error",
-                tr("err.git.worktree_branch", current=current, expected=row["branch"]),
-            )
+        verify_task_worktree(config, row)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     branch_exists = bool(git(config, "show-ref", "--verify", f"refs/heads/{row['branch']}", check=False))
@@ -212,7 +248,7 @@ def parse_worktree_listing(text: str) -> list[dict[str, str | None]]:
     """Parse `git worktree list --porcelain` into one dict per registered worktree."""
     entries: list[dict[str, str | None]] = []
     current: dict[str, str | None] | None = None
-    for line in text.splitlines():
+    for line in (text.split("\0") if "\0" in text else text.splitlines()):
         if line.startswith("worktree "):
             current = {"path": line[len("worktree ") :], "branch": None, "head": None}
             entries.append(current)
@@ -220,7 +256,50 @@ def parse_worktree_listing(text: str) -> list[dict[str, str | None]]:
             current["head"] = line[len("HEAD ") :]
         elif current is not None and line.startswith("branch "):
             current["branch"] = line[len("branch ") :].removeprefix("refs/heads/")
+        elif current is not None and (line == "locked" or line.startswith("locked ")):
+            current["locked"] = line
     return entries
+
+
+def remove_verified_branch(config: dict[str, Any], branch: str, commit: str, target: str) -> bool:
+    if not branch.startswith("agenthub/") or branch == target:
+        return False
+    if any(entry["branch"] == branch for entry in registered_worktrees(config)):
+        return False
+    ref = f"refs/heads/{branch}"
+    if git(config, "rev-parse", "--verify", ref, check=False) != commit:
+        return False
+    git(config, "update-ref", "-d", ref, commit)
+    return True
+
+
+def target_commit(config: dict[str, Any], merge_commit: str, target_branch: str) -> str:
+    commit = git(config, "rev-parse", "--verify", f"{merge_commit}^{{commit}}")
+    head = git(config, "rev-parse", "--verify", f"refs/heads/{target_branch}^{{commit}}")
+    if head != commit:
+        raise HubError("git.error", tr("err.git.close_head", target_branch=target_branch))
+    return commit
+
+
+def target_contains_patch(config: dict[str, Any], base: str, task: str, target: str) -> bool:
+    repository = str(config["execution"]["repository"])
+    patch_args = ("diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", base, task)
+    patch = subprocess.run(git_argv(repository, *patch_args), capture_output=True, check=False)
+    if patch.returncode:
+        raise HubError("git.error", tr("err.git.diff_read"))
+    if not patch.stdout:
+        return False
+    with tempfile.TemporaryDirectory(prefix="agenthub-git-index-") as temp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(temp) / "index"))
+        index = subprocess.run(git_argv(repository, "read-tree", target), env=env, capture_output=True, check=False)
+        if index.returncode:
+            raise HubError("git.error", tr("err.git.diff_read"))
+        result = subprocess.run(
+            git_argv(repository, "-c", "apply.ignoreWhitespace=no", "apply", "--cached", "--reverse", "--check",
+                     "--whitespace=nowarn", "-"),
+            env=env, input=patch.stdout, capture_output=True, check=False,
+        )
+    return result.returncode == 0
 
 
 def _patch_id_for_diff(config: dict[str, Any], *diff_args: str) -> str:
@@ -258,10 +337,7 @@ def verify_merge_strategy(
     allow_diverged: bool,
 ) -> dict[str, Any]:
     """Verify integration of an approved task commit under ancestor, squash, or rebase."""
-    git(config, "rev-parse", "--verify", f"{merge_commit}^{{commit}}")
-    target_head = git(config, "rev-parse", "--verify", f"refs/heads/{target_branch}^{{commit}}")
-    if target_head != merge_commit:
-        raise HubError("git.error", tr("err.git.close_head", target_branch=target_branch))
+    merge_commit = target_commit(config, merge_commit, target_branch)
 
     if strategy == "ancestor":
         if not git_ok(config, "merge-base", "--is-ancestor", task_commit, merge_commit):
@@ -292,7 +368,8 @@ def verify_merge_strategy(
             merge_patch_id = _patch_id_for_diff(
                 config, "diff-tree", "--root", "-p", "--no-renames", "--full-index", merge_commit
             )
-        matched = bool(task_patch_id) and task_patch_id == merge_patch_id
+        matched = (bool(task_patch_id) and task_patch_id == merge_patch_id
+                   and target_contains_patch(config, base_commit, task_commit, merge_commit))
         diverged = not matched
         if diverged and not allow_diverged:
             raise HubError(
@@ -308,9 +385,9 @@ def verify_merge_strategy(
         }
 
     if strategy == "rebase":
-        cherry_out = git(config, "cherry", f"refs/heads/{target_branch}", task_commit, base_commit)
+        cherry_out = git(config, "cherry", merge_commit, task_commit, base_commit)
         unmatched = [line for line in cherry_out.splitlines() if line.startswith("+ ")]
-        diverged = bool(unmatched)
+        diverged = bool(unmatched) or not target_contains_patch(config, base_commit, task_commit, merge_commit)
         if diverged and not allow_diverged:
             raise HubError(
                 "git.error",

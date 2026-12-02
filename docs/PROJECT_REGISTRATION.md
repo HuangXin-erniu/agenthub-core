@@ -38,6 +38,9 @@ You can scaffold a registration directly with `agenthub init-project`:
   agenthub init-project <project_id> --dir projects/<project_id> --mode remote --ssh-host <alias> --repo <repo_path>
   ```
 
+  Pass authority-side absolute paths for the selected `--shell`. For deployment, place the
+  registration under `projects/<project_id>` in the Core source checkout.
+
 Manual checklist (or customization after `init-project`):
 
 1. Copy `templates/project.example.json` to a private

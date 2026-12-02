@@ -33,6 +33,7 @@ hub = load("agenthub_runtime", "agent_hub.py")
 CORE_COPY = [
     "agent_hub.py",
     "scripts/deploy_project.py",
+    "scripts/deploy_worker.py",
     "scripts/smoke_project.py",
     "scripts/check_release.py",
     "scripts/audit_agenthub.py",
@@ -232,46 +233,48 @@ class WheelTests(HubFixture):
             self.assertIn("agenthub/py.typed", names)
             self.assertIn("agenthub/schemas/task-contract.v2.schema.json", names)
 
-        self.decide()
-        config_before = self.config.read_bytes()
-        state_before = self.state.read_bytes()
-        environment = self.root / "installed"
-        scripts = environment / ("Scripts" if os.name == "nt" else "bin")
-        python = scripts / ("python.exe" if os.name == "nt" else "python")
-        agenthub = scripts / ("agenthub.exe" if os.name == "nt" else "agenthub")
-
         def run(*command):
             result = subprocess.run(
-                command, cwd=self.root, capture_output=True, text=True, encoding="utf-8", errors="replace"
+                command, cwd=self.root, capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout
 
-        previous_source = self.root / "previous-source"
-        previous_source.mkdir()
-        for name in ("README.md", "LICENSE"):
-            shutil.copyfile(ROOT / name, previous_source / name)
-        (previous_source / "pyproject.toml").write_bytes(release.git(ROOT, "show", "v2.4.6:pyproject.toml"))
-        (previous_source / "agent_hub.py").write_bytes(release.git(ROOT, "show", "v2.4.6:agent_hub.py"))
-        previous_dist = self.root / "previous-dist"
-        run(sys.executable, "-m", "build", "--wheel", "--outdir", str(previous_dist), str(previous_source))
-        previous_wheel = previous_dist / "agenthub_core-2.4.6-py3-none-any.whl"
+        for previous_version in ("2.4.6", "2.5.0"):
+            with self.subTest(previous=previous_version):
+                previous_source = self.root / f"source-{previous_version}"
+                archive_data = release.git(ROOT, "archive", "--format=zip", f"v{previous_version}")
+                with ZipFile(io.BytesIO(archive_data)) as archive:
+                    archive.extractall(previous_source)
+                previous_dist = self.root / f"dist-{previous_version}"
+                run(sys.executable, "-m", "build", "--wheel", "--outdir", str(previous_dist), str(previous_source))
+                previous_wheel = previous_dist / f"agenthub_core-{previous_version}-py3-none-any.whl"
 
-        run(sys.executable, "-m", "venv", str(environment))
-        install = (str(python), "-m", "pip", "install", "--no-index", "--no-deps")
-        run(*install, str(previous_wheel))
-        self.assertEqual(run(str(agenthub), "--version").strip(), "AgentHub 2.4.6")
-        run(*install, "--upgrade", str(wheel))
-        self.assertEqual(run(str(agenthub), "--version").strip(), f"AgentHub {hub.VERSION}")
-        self.assertEqual(run(str(python), "-m", "agenthub", "--version").strip(), f"AgentHub {hub.VERSION}")
-        schema_out = json.loads(run(str(agenthub), "schema", "list"))
-        self.assertEqual(len(schema_out["data"]["schemas"]), 5)
-        self.assertEqual(self.config.read_bytes(), config_before)
-        self.assertEqual(self.state.read_bytes(), state_before)
-        status = json.loads(run(str(agenthub), "--config", str(self.config), "--device", "authority", "status", "worker_a"))
-        self.assertTrue(status["ok"])
-        self.assertEqual(status["data"]["project"], "test")
-        self.assertEqual(status["data"]["version"], hub.VERSION)
+                environment = self.root / f"installed-{previous_version}"
+                scripts = environment / ("Scripts" if os.name == "nt" else "bin")
+                python = scripts / ("python.exe" if os.name == "nt" else "python")
+                agenthub = scripts / ("agenthub.exe" if os.name == "nt" else "agenthub")
+                run(sys.executable, "-m", "venv", str(environment))
+                install = (str(python), "-m", "pip", "install", "--no-index", "--no-deps")
+                run(*install, str(previous_wheel))
+                self.assertEqual(run(str(agenthub), "--version").strip(), f"AgentHub {previous_version}")
+                state = self.root / f"state-{previous_version}.db"
+                cli = (str(agenthub), "--config", str(self.config), "--state", str(state), "--device", "client_primary")
+                run(*cli, "decision", "admin_agent", "--key", "upgrade", "--summary", "kept", "--rationale", "fixture")
+                before = state.read_bytes()
+                config_before = self.config.read_bytes()
+
+                run(*install, "--upgrade", str(wheel))
+                self.assertEqual(run(str(agenthub), "--version").strip(), f"AgentHub {hub.VERSION}")
+                self.assertEqual(run(str(python), "-m", "agenthub", "--version").strip(), f"AgentHub {hub.VERSION}")
+                self.assertEqual(len(json.loads(run(str(agenthub), "schema", "list"))["data"]["schemas"]), 5)
+                self.assertEqual(self.config.read_bytes(), config_before)
+                self.assertEqual(state.read_bytes(), before)
+                data = json.loads(run(*cli, "context", "admin_agent"))["data"]
+                self.assertEqual(data["project"], "test")
+                self.assertEqual(data["decisions"][0]["decision_key"], "upgrade")
+                status = json.loads(run(*cli, "status", "admin_agent"))["data"]
+                self.assertEqual(status["version"], hub.VERSION)
 
 
 if __name__ == "__main__":

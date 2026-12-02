@@ -78,6 +78,7 @@ def audit(root: Path = ROOT) -> dict:
     core_surfaces = _core_python_surfaces(root)
     script_files = [
         "scripts/deploy_project.py",
+        "scripts/deploy_worker.py",
         "scripts/smoke_project.py",
         "scripts/check_release.py",
         "scripts/audit_agenthub.py",
@@ -212,7 +213,7 @@ def audit(root: Path = ROOT) -> dict:
                 config["state_authority"]["database"],
             )
         )
-        for surface in (*core_surfaces, "scripts/deploy_project.py"):
+        for surface in (*core_surfaces, "scripts/deploy_project.py", "scripts/deploy_worker.py"):
             content = (root / surface).read_text(encoding="utf-8")
             for marker in identities:
                 if len(marker) >= 4 and re.search(

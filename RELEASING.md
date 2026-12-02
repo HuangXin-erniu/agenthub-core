@@ -5,7 +5,7 @@ A release consists of an annotated Git tag and a GitHub Release containing the P
 ## Version scheme
 
 - Use `MAJOR.MINOR.PATCH`; the tag is `v` followed by the version, for example `v2.4.5`.
-- `agent_hub.py` `VERSION` is the source of truth. It must agree with a matching
+- `src/agenthub/constants.py` `VERSION` is the source of truth. It must agree with a matching
   `CHANGELOG.md` section `## X.Y.Z — YYYY-MM-DD`. README, SECURITY, registration docs
   and the template do not repeat the version.
 - Configuration schema and database schema are versioned separately. State any

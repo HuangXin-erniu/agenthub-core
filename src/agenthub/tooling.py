@@ -4,16 +4,17 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from . import config as config_mod
-from . import contracts, db, git_ops, schemas
-from .constants import CANONICAL_CONFIG_KEYS, REPO_ROOT, SCHEMA_VERSION, SUPPORTED_LANGS
+from . import contracts, db, git_ops, rpc, schemas
+from .constants import CANONICAL_CONFIG_KEYS, SCHEMA_VERSION, SUPPORTED_LANGS
 from .errors import HubError
 from .i18n import normalize_lang, tr
 
@@ -44,15 +45,6 @@ def do_schema(
     raise HubError("input.invalid", tr("err.input.unknown_command", command=subcommand))
 
 
-def _relative_or_abs(target: Path, base: Path) -> str:
-    target_res = target.resolve()
-    base_res = base.resolve()
-    repo_res = REPO_ROOT.resolve()
-    if target_res.is_relative_to(repo_res) and base_res.is_relative_to(repo_res):
-        return os.path.relpath(target_res, base_res).replace("\\", "/")
-    return str(target_res)
-
-
 def _posix_local_wrapper(config_file: Path, device: str) -> str:
     return "\n".join([
         "#!/bin/sh",
@@ -74,10 +66,10 @@ def _windows_local_wrapper(config_file: Path, device: str) -> str:
         f'if not defined AGENTHUB_CONFIG set "AGENTHUB_CONFIG={config_file.resolve()}"',
         f'if not defined AGENTHUB_DEVICE set "AGENTHUB_DEVICE={device}"',
         "where agenthub >nul 2>nul",
-        "if %ERRORLEVEL%==0 (",
-        '  agenthub --local --config "%AGENTHUB_CONFIG%" --device "%AGENTHUB_DEVICE%" %*',
-        "  exit /b %ERRORLEVEL%",
-        ")",
+        "if errorlevel 1 goto module",
+        'agenthub --local --config "%AGENTHUB_CONFIG%" --device "%AGENTHUB_DEVICE%" %*',
+        "exit /b %ERRORLEVEL%",
+        ":module",
         'python -m agenthub --local --config "%AGENTHUB_CONFIG%" --device "%AGENTHUB_DEVICE%" %*',
         "exit /b %ERRORLEVEL%",
         "",
@@ -88,11 +80,12 @@ def _posix_remote_launcher(project_root: str, python_rel: str, core_rel: str, co
     return "\n".join([
         "#!/bin/sh",
         "set -eu",
-        f'AUTHORITY_ROOT="${{AGENTHUB_AUTHORITY_ROOT:-{project_root}}}"',
+        f"DEFAULT_ROOT={shlex.quote(project_root)}",
+        'AUTHORITY_ROOT="${AGENTHUB_AUTHORITY_ROOT:-$DEFAULT_ROOT}"',
         f'PYTHON="$AUTHORITY_ROOT/{python_rel}"',
         f'CORE="$AUTHORITY_ROOT/{core_rel}"',
         f'CONFIG="$AUTHORITY_ROOT/{config_rel}"',
-        f'STATE="$AUTHORITY_ROOT/{state_rel}"',
+        f"STATE={shlex.quote(state_rel)}",
         'exec "$PYTHON" "$CORE" --local --config "$CONFIG" --state "$STATE" "$@"',
         "",
     ])
@@ -107,7 +100,7 @@ def _windows_remote_launcher(project_root: str, python_rel: str, core_rel: str, 
         f'set "PYTHON=%ROOT%{python_rel}"',
         f'set "CORE=%ROOT%{core_rel}"',
         f'set "CONFIG=%ROOT%{config_rel}"',
-        f'set "STATE=%ROOT%{state_rel}"',
+        f'set "STATE={state_rel}"',
         'if not exist "%PYTHON%" (echo [AgentHub] Python not found: %PYTHON% 1>&2 & exit /b 2)',
         'if not exist "%CORE%" (echo [AgentHub] Runtime not deployed: %CORE% 1>&2 & exit /b 2)',
         '"%PYTHON%" "%CORE%" --local --config "%CONFIG%" --state "%STATE%" %*',
@@ -185,11 +178,10 @@ def do_init_project(
         raise HubError("config.invalid", tr("err.config.remote_shell"))
 
     out_dir = Path(target_dir).expanduser().resolve()
-    repo_path = Path(repo).expanduser().resolve() if repo else Path.cwd().resolve()
-    wt_path = Path(worktree_root).expanduser().resolve() if worktree_root else (out_dir / "worktrees")
-    db_path = Path(state_path).expanduser().resolve() if state_path else (out_dir / "state.db")
-
     if mode == "local":
+        repo_path = Path(repo).expanduser().resolve() if repo else Path.cwd()
+        wt_path = Path(worktree_root).expanduser().resolve() if worktree_root else out_dir / "worktrees"
+        db_path = Path(state_path).expanduser().resolve() if state_path else out_dir / "state.db"
         device_id = "local"
         config_data: dict[str, Any] = {
             "schema_version": 1,
@@ -235,10 +227,23 @@ def do_init_project(
         }
         exec_files = {wrapper_name} if chosen_shell == "posix_sh" else set()
     else:
+        path_type = PureWindowsPath if chosen_shell == "windows_cmd" else PurePosixPath
+        authority_root = path_type(repo if repo else str(Path.cwd()))
+        authority_worktrees = (
+            path_type(worktree_root) if worktree_root else authority_root.with_name(f"{authority_root.name}-worktrees")
+        ) if authority_root.name else path_type(worktree_root or "")
+        authority_state = path_type(state_path) if state_path else authority_root / ".agenthub" / "state.db"
+        if not all(path.is_absolute() for path in (authority_root, authority_worktrees, authority_state)):
+            raise HubError("config.invalid", tr("err.init.authority_paths"))
+        if chosen_shell == "windows_cmd" and any(
+            char in str(path) for path in (authority_root, authority_worktrees, authority_state)
+            for char in ('"', "%", "\r", "\n", "\0")
+        ):
+            raise HubError("config.invalid", tr("err.init.authority_paths"))
         launcher_rel = ".agenthub/agenthub.cmd" if chosen_shell == "windows_cmd" else ".agenthub/agenthub.sh"
         launcher_local = "agenthub.cmd" if chosen_shell == "windows_cmd" else "agenthub.sh"
         adapter = "ssh_atomic_windows" if chosen_shell == "windows_cmd" else "ssh_atomic_posix"
-        runtime_source = _relative_or_abs(REPO_ROOT / "agent_hub.py", out_dir)
+        runtime_source = "../../agent_hub.py"
         py_rel = "python.exe" if chosen_shell == "windows_cmd" else ".venv/bin/python"
         config_data = {
             "schema_version": 1,
@@ -254,12 +259,12 @@ def do_init_project(
             },
             "state_authority": {
                 "host": authority_host,
-                "database": str(db_path),
+                "database": str(authority_state),
                 "policy": "single_authority_local",
             },
             "execution": {
-                "repository": str(repo_path),
-                "worktree_root": str(wt_path),
+                "repository": str(authority_root),
+                "worktree_root": str(authority_worktrees),
                 "max_active_tasks_per_executor": 1,
                 "max_contract_bytes": 16384,
                 "session_policy": "optional",
@@ -268,7 +273,7 @@ def do_init_project(
                 "enabled": True,
                 "shell": chosen_shell,
                 "ssh_host": str(ssh_host).strip(),
-                "project_root": str(repo_path),
+                "project_root": str(authority_root),
                 "launcher": launcher_rel,
                 "ssh_options": [
                     "BatchMode=yes",
@@ -297,9 +302,9 @@ def do_init_project(
             },
         }
         launcher_body = (
-            _windows_remote_launcher(str(repo_path), py_rel, ".agenthub\\agent_hub.py", ".agenthub\\project.json", str(db_path))
+            _windows_remote_launcher(str(authority_root), py_rel, ".agenthub\\agent_hub.py", ".agenthub\\project.json", str(authority_state))
             if chosen_shell == "windows_cmd"
-            else _posix_remote_launcher(str(repo_path), py_rel, ".agenthub/agent_hub.py", ".agenthub/project.json", str(db_path))
+            else _posix_remote_launcher(str(authority_root), py_rel, ".agenthub/agent_hub.py", ".agenthub/project.json", str(authority_state))
         )
         files = {
             "project.json": json.dumps(config_data, ensure_ascii=False, indent=2) + "\n",
@@ -311,7 +316,7 @@ def do_init_project(
         }
         exec_files = {launcher_local} if chosen_shell == "posix_sh" else set()
 
-    schemas.validate_document("project-config", config_data)
+    config_mod.validate_config(config_data, offline=mode == "remote")
 
     written: list[str] = []
     if not force:
@@ -332,7 +337,6 @@ def do_init_project(
             if rel in exec_files and os.name != "nt":
                 target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             written.append(str(target))
-        config_mod.load_config(out_dir / "project.json")
     else:
         written = [str(out_dir / rel) for rel in files]
 
@@ -361,6 +365,7 @@ def do_doctor(
     device: str,
     *,
     check_remote: bool = False,
+    authority_rpc: bool = False,
 ) -> dict[str, Any]:
     """Run non-mutating environment, config, git, and database health diagnostics."""
     if agent is not None:
@@ -395,14 +400,19 @@ def do_doctor(
         )
     )
 
-    git_ver = subprocess.run(["git", "--version"], capture_output=True, text=True, check=False)
-    if git_ver.returncode == 0:
+    try:
+        git_ver = subprocess.run(["git", "--version"], capture_output=True, text=True, check=False)
+    except OSError:
+        git_ver = None
+    if git_ver is not None and git_ver.returncode == 0:
         checks.append(_check("runtime.git", "pass", git_ver.stdout.strip()))
     else:
         checks.append(_check("runtime.git", "fail", "git binary not available", remediation="Install Git with worktree support"))
 
     repo = Path(str(config["execution"]["repository"])).expanduser().resolve()
-    if repo.is_dir():
+    if git_ver is None or git_ver.returncode:
+        checks.append(_check("git.repository", "fail", "Git repository check unavailable"))
+    elif repo.is_dir():
         probe = subprocess.run(
             git_ops.git_argv(str(repo), "rev-parse", "--is-inside-work-tree"),
             capture_output=True,
@@ -459,7 +469,7 @@ def do_doctor(
                     checks.append(_check("state.database", "fail", f"unsupported SQLite schema version: {version}"))
             finally:
                 conn.close()
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, HubError) as exc:
             checks.append(_check("state.database", "fail", f"unable to read state database: {exc}"))
 
     remote = config.get("remote", {})
@@ -477,19 +487,23 @@ def do_doctor(
                 )
             )
         if check_remote:
-            ssh_cmd = ["ssh"]
-            for opt in remote.get("ssh_options", ["BatchMode=yes", "ConnectTimeout=10"]):
-                ssh_cmd.extend(["-o", str(opt)])
-            ssh_cmd.extend([str(remote["ssh_host"]), "true"])
-            probe = subprocess.run(ssh_cmd, capture_output=True, text=True, check=False)
-            checks.append(
-                _check(
-                    "remote.ssh",
-                    "pass" if probe.returncode == 0 else "fail",
-                    f"ssh {remote['ssh_host']} exit={probe.returncode}",
-                    remediation=None if probe.returncode == 0 else (probe.stderr.strip() or "Verify SSH host alias and key auth"),
-                )
-            )
+            if authority_rpc:
+                checks.append(_check("remote.ssh", "pass", "SSH RPC reached the configured authority"))
+            else:
+                command = "cmd /d /c exit 0" if remote.get("shell") == "windows_cmd" else "true"
+                try:
+                    probe = subprocess.run(
+                        [*rpc.ssh_argv(remote), command], capture_output=True, text=True, check=False
+                    )
+                except OSError as exc:
+                    checks.append(_check("remote.ssh", "fail", str(exc), remediation="Install or configure OpenSSH"))
+                else:
+                    checks.append(_check(
+                        "remote.ssh",
+                        "pass" if probe.returncode == 0 else "fail",
+                        f"ssh {remote['ssh_host']} exit={probe.returncode}",
+                        remediation=None if probe.returncode == 0 else (probe.stderr.strip() or "Verify SSH settings"),
+                    ))
 
     counts = {
         level: sum(1 for item in checks if item["status"] == level)
