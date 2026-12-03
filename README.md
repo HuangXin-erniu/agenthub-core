@@ -1,146 +1,70 @@
 # AgentHub Core
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-AgentHub is a small, decision-first control plane for AI-agent collaboration across
-independent projects. Deciders publish compact, immutable task contracts; executors
-work in isolated Git worktrees and return commits, evidence or explicit blockers.
+[![CI on main](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml?query=branch%3Amain)
+[Latest release](https://github.com/HuangXin-erniu/agenthub-core/releases/latest) · [MIT license](LICENSE)
 
-This repository contains only the reusable mechanism, templates and tests. Project
-registrations, business source, datasets, models, credentials and workflow databases
-stay outside the published history. The runtime uses only the Python standard library.
+AgentHub Core is a decision-first control plane for teams coordinating AI agents across Git projects. A decider turns a decision into a task contract with an assignee, a base commit, allowed paths, and acceptance criteria. The executor works in a dedicated Git worktree. The reviewer can trace the outcome back to its contract, evidence, and integration commit.
 
-The full contract, command, configuration and state semantics live in
-[docs/SPEC.md](docs/SPEC.md). This README is a quickstart.
+## What it provides
 
-## Requirements
+- **Scoped tasks.** Publish immutable contracts with path boundaries, dependencies, acceptance criteria, and optional evidence gates.
+- **Resumable execution.** Keep checkpoints, device handoffs, and session ownership with each task.
+- **Auditable review.** Record completed work or explicit blockers, review the submission, and verify Git integration at close.
+- **One authority per project.** Keep SQLite state and worktrees on the authority host. Run locally or connect clients over SSH. The runtime uses only the Python standard library.
 
-- Python 3.10 or later and Git with worktree support.
-- Windows or a POSIX host. CI covers Windows/Linux with Python 3.10 and 3.13.
-- OpenSSH for remote clients; PowerShell/sh and sha256sum for deployment.
+## Install
 
-## Architecture
+You need Python 3.10 or later and Git with worktree support. The quickstart runs in PowerShell or a POSIX shell. Remote clients also need OpenSSH.
 
-```text
-AgentHub core (src/agenthub/): lifecycle, roles, schemas, SQLite state, i18n
-    |
-Private project registration: agents, devices, paths, SSH and deployment mapping
-    |
-Authority host: canonical repository + local SQLite state + task worktrees
+Download the `agenthub_core-…-py3-none-any.whl` asset from the [latest GitHub Release](https://github.com/HuangXin-erniu/agenthub-core/releases/latest). With uv, replace the placeholder with the downloaded file path.
+
+```sh
+uv tool install "<downloaded wheel path>"
+agenthub --version
 ```
 
-Roles are additive: `administrator`, `decider`, `executor`. One Agent may hold
-several roles and use one unified `context`. Self-review is allowed unless
-`agents.<id>.self_review` is set to `forbid`.
+With pip, run the following in an activated virtual environment.
+
+```sh
+python -m pip install "<downloaded wheel path>"
+agenthub --version
+```
+
+From a source checkout, run `python agent_hub.py --version` directly. To use `python -m agenthub` from source, first install the checkout into your environment with `python -m pip install -e .`.
 
 ## Quickstart
 
-Pick the wheel for the version you want from [GitHub Releases](https://github.com/HuangXin-erniu/agenthub-core/releases).
-Install it from a downloaded file or the asset URL. To update, run the same
-command with the new version's wheel.
+Start in a new empty directory. These commands create a demo Git repository and a separate local registration. The Git identity applies only to the demo commit.
 
 ```sh
-uv tool install "<wheel path or release asset URL>"
-agenthub --version
-agenthub init-project my-project --dir ./my-project --mode local --repo /path/to/repo
-agenthub --config ./my-project/project.json --device local doctor
-agenthub --config ./my-project/project.json --device local context decider
+git init -b main demo-repo
+git -C demo-repo -c user.name="AgentHub Demo" -c user.email=agenthub@example.invalid commit --allow-empty -m "Initialize demo"
+agenthub init-project demo --dir ./demo-registration --mode local --repo ./demo-repo --worktree-root ./demo-worktrees
+agenthub --config ./demo-registration/project.json --device local doctor
+agenthub --config ./demo-registration/project.json --device local context decider
 ```
 
-From a source checkout, use `python -m agenthub` or the compatibility shim `python agent_hub.py`:
+The doctor response should contain `data.ok: true`. The context response should identify the project as `demo` and show an empty workbench. Continue with the [complete task walkthrough](docs/QUICKSTART.md) to publish, claim, review, and close your first task.
 
-```sh
-python agent_hub.py --project <project_id> --device <device_id> context <decider_agent_id>
-python agent_hub.py --project <project_id> --device <device_id> next <executor_agent_id>
-python agent_hub.py --project <project_id> --device <device_id> --session <window_id> \
-  next <executor_agent_id> --available
-```
+## How work flows
 
-Global options (`--project`, `--config`, `--state`, `--device`, `--session`, `--lang`,
-`--compact`, `--text`) must precede the subcommand. Select a registration explicitly via
-`--config`, `AGENTHUB_CONFIG`, `--project`, or `AGENTHUB_PROJECT`. JSON arguments accept
-inline JSON or `@<file>` for `--spec`, `--progress` and `--result`.
+1. A **decider** records a decision and publishes a contract for an executor.
+2. The **executor** claims the task, works in its Git worktree, and submits a commit with evidence or records a blocker.
+3. A **reviewer** approves or requests rework. After approved work is integrated through the project's Git workflow, an **administrator** closes the task with integration evidence.
 
-## Commands
+Each project keeps its registration, repository, and state outside the public Core repository. Agent, device, and session IDs are workflow identifiers. Authentication and execution isolation are handled by the host environment. See the [trust boundary](docs/SPEC.md#1-scope-and-trust-boundary).
 
-| Command | Purpose |
-| --- | --- |
-| `status`, `context`, `next`, `show`, `audit` | Inspect authorized state (`--view summary\|full`) |
-| `decision`, `post` | Record a decision and publish its contract |
-| `claim`, `release` | Claim work or return it to the queue |
-| `checkpoint`, `heartbeat`, `handoff` | Save progress, refresh liveness, move device |
-| `submit`, `review`, `close` | Submit evidence, review and integrate (`--merge-strategy`) |
-| `cancel`, `supersede`, `prune` | Preserve cancellation/replacement and reclaim worktrees |
-| `schema`, `doctor`, `init-project` | Inspect/validate JSON Schemas, run diagnostics, scaffold projects |
+## Documentation
 
-All commands print one JSON envelope (`{"ok": true, "data": ...}`) and use
-`{"ok": false, "error": {"code": ..., "message": ..., "hint": ...}}` on stderr for domain
-errors. Pass `--compact` for single-line JSON, `--lang zh-CN` (or `AGENTHUB_LANG=zh-CN`)
-for Simplified Chinese, and `--text` for a human-readable view. See
-[the command contract](docs/SPEC.md#4-command-line-contract).
+- [Task walkthrough](docs/QUICKSTART.md) takes a local task from decision to close.
+- [Core specification](docs/SPEC.md) defines CLI output, contracts, roles, sessions, state, and deployment behavior.
+- [Project registration](docs/PROJECT_REGISTRATION.md) covers private configuration, remote authorities, and upgrades.
+- [Changelog](CHANGELOG.md) lists release changes. [Release process](RELEASING.md) documents verification and publication.
 
-## Contract and workflow
+## Help and contributions
 
-A minimal contract requires `id`, `title`, `objective`, `assignee`, `decision_key`,
-`base_commit`, `instructions`, `acceptance` and `allowed_paths`. Optional fields add
-`forbidden_paths`, `depends_on`, numeric `gates`, `artifacts`, `allow_path_overlap`,
-`priority` and `chain_id`. Inspect formal Draft 2020-12 JSON Schemas with `agenthub schema list`.
+Use [GitHub Issues](https://github.com/HuangXin-erniu/agenthub-core/issues) for bug reports, documentation questions, and feature requests. Include the runtime version, OS, relevant command, and a minimal reproduction with private data removed. Follow the [security reporting policy](SECURITY.md#reporting) for vulnerabilities.
 
-```sh
-# decision and contract
-agenthub ... decision <admin> --key D-1 --summary "..." --rationale "..."
-agenthub ... post <admin> --spec @task.json --dry-run
-agenthub ... post <admin> --spec @task.json
-
-# execution
-agenthub ... --session win-a claim <executor> TASK-001
-agenthub ... --session win-a checkpoint <executor> TASK-001 --progress @progress.json
-agenthub ... --session win-a submit <executor> TASK-001 --result @result.json
-
-# review and integration
-agenthub ... review <decider> TASK-001 --action approve --note "..."
-# merge through the project's normal reviewed Git process (ff/merge, squash, or rebase), then:
-agenthub ... close <admin> TASK-001 --merge-commit <sha> --target-branch main \
-  --merge-strategy ancestor --note "..."
-```
-
-`submit` evaluates declared gates and mechanically records Git `diff_stats`; a failed
-required gate must be returned as a `blocked` submission. `close` verifies integration
-against `--target-branch` (`ancestor`, `squash`, or `rebase`, with `--allow-diverged`
-for conflict-adjusted PR merges) and removes the worktree.
-
-## Concurrency, sessions and state
-
-Each task keeps its own worktree, branch and active device. An executor holds one
-in-progress task by default; set `execution.max_active_tasks_per_executor` (1-32) to
-allow more, optionally lowered per Agent. Only `in_progress` tasks consume a slot.
-
-A claim records the caller-declared session. `checkpoint`, `submit`, `handoff` and
-`release` reject another window of the same identity. With
-`execution.session_policy: required`, claims need a session and an unbound legacy
-claim must be bound once with `--session <id> heartbeat <executor> <task_id>`. A lease is
-advisory: expiry is reported but never releases work automatically.
-
-The authority owns SQLite state and worktrees. Keep them outside synchronized
-folders; back up state separately. Schema 4 is migrated to schema 5 on first open
-after writing a `state.db.v4-<UTC timestamp>.bak` backup. A schema 5 database is not
-readable by 2.4.3; restore that backup to downgrade.
-
-## Verification and deployment
-
-```sh
-python scripts/audit_agenthub.py
-python -m unittest discover -s tests -v
-python scripts/check_release.py
-```
-
-Deployment replaces managed files individually, automatically expanding `src/agenthub/`
-alongside `agent_hub.py`, verifies every SHA-256 hash before the first replacement,
-retains the replaced generation (`staging-previous`), restores it if the self-check
-fails, and supports `--dry-run`, `--verify` and `--rollback`. It never modifies SQLite state.
-
-## Contributing and license
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) and
-[SECURITY.md](SECURITY.md). Release tagging and GitHub Releases follow
-[RELEASING.md](RELEASING.md). Licensed under [MIT](LICENSE).
+Read the [contribution guide](CONTRIBUTING.md) and [repository working rules](AGENTS.md) before opening a pull request. See [contributors](https://github.com/HuangXin-erniu/agenthub-core/graphs/contributors) for the project's contributors.

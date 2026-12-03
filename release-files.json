@@ -13,6 +13,7 @@
   "SECURITY.md",
   "agent_hub.py",
   "docs/PROJECT_REGISTRATION.md",
+  "docs/QUICKSTART.md",
   "docs/SPEC.md",
   "projects/README.md",
   "pyproject.toml",
