@@ -5,18 +5,19 @@
 [![CI on main](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml?query=branch%3Amain)
 [Latest release](https://github.com/HuangXin-erniu/agenthub-core/releases/latest) · [MIT license](LICENSE)
 
-AgentHub Core is a decision-first control plane for teams coordinating AI agents across Git projects. A decider turns a decision into a task contract with an assignee, a base commit, allowed paths, and acceptance criteria. The executor works in a dedicated Git worktree. The reviewer can trace the outcome back to its contract, evidence, and integration commit.
+**From decision to merge, keep AI-agent work traceable.**
 
-## What it provides
+AgentHub Core is a lightweight, decision-first control plane for engineering teams coordinating AI agents across Git repositories. It records who owns each task, what they can change, where they left off, and what evidence supports the result. [Run your first task](#quickstart) in a local demo repository.
 
-- **Scoped tasks.** Publish immutable contracts with path boundaries, dependencies, acceptance criteria, and optional evidence gates.
-- **Resumable execution.** Keep checkpoints, device handoffs, and session ownership with each task.
-- **Auditable review.** Record completed work or explicit blockers, review the submission, and verify Git integration at close.
-- **One authority per project.** Keep SQLite state and worktrees on the authority host. Run locally or connect clients over SSH. The runtime uses only the Python standard library.
+## When to use it
+
+- **Several agents are working in parallel.** Publish an immutable task contract with a base commit, allowed paths, dependencies, and acceptance criteria. Each executor works in a dedicated Git worktree.
+- **Work moves between windows or devices.** Use checkpoints, session ownership, and device handoffs to resume a claim with its latest progress.
+- **A change needs review before integration.** Review the submitted commit or blocker against the contract, then close the task against verified Git integration. The audit log ties the outcome back to the decision.
 
 ## Install
 
-You need Python 3.10 or later and Git with worktree support. The quickstart runs in PowerShell or a POSIX shell. Remote clients also need OpenSSH.
+You need Python 3.10 or later and Git with worktree support. The quickstart runs in PowerShell or a POSIX shell. Remote clients also need OpenSSH. The runtime uses only the Python standard library.
 
 Download the `agenthub_core-…-py3-none-any.whl` asset from the [latest GitHub Release](https://github.com/HuangXin-erniu/agenthub-core/releases/latest). With uv, replace the placeholder with the downloaded file path.
 
@@ -54,7 +55,7 @@ The doctor response should contain `data.ok: true`. The context response should 
 2. The **executor** claims the task, works in its Git worktree, and submits a commit with evidence or records a blocker.
 3. A **reviewer** approves or requests rework. After approved work is integrated through the project's Git workflow, an **administrator** closes the task with integration evidence.
 
-Each project keeps its registration, repository, and state outside the public Core repository. Agent, device, and session IDs are workflow identifiers. Authentication and execution isolation are handled by the host environment. See the [trust boundary](docs/SPEC.md#1-scope-and-trust-boundary).
+Each project has one authority for its SQLite state and worktrees. Keep private registrations, project repositories, and state outside the public Core repository. Agent, device, and session IDs are workflow identifiers. Authentication and execution isolation are handled by the host environment. See the [trust boundary](docs/SPEC.md#1-scope-and-trust-boundary).
 
 ## Documentation
 
@@ -65,6 +66,8 @@ Each project keeps its registration, repository, and state outside the public Co
 
 ## Help and contributions
 
-Use [GitHub Issues](https://github.com/HuangXin-erniu/agenthub-core/issues) for bug reports, documentation questions, and feature requests. Include the runtime version, OS, relevant command, and a minimal reproduction with private data removed. Follow the [security reporting policy](SECURITY.md#reporting) for vulnerabilities.
+Use the [GitHub issue chooser](https://github.com/HuangXin-erniu/agenthub-core/issues/new/choose) for bug reports, documentation questions, and feature requests. Include the runtime version, OS, relevant command, and a minimal reproduction with private data removed. Follow the [security reporting policy](SECURITY.md#reporting) for vulnerabilities.
 
-Read the [contribution guide](CONTRIBUTING.md) and [repository working rules](AGENTS.md) before opening a pull request. See [contributors](https://github.com/HuangXin-erniu/agenthub-core/graphs/contributors) for the project's contributors.
+Read the [contribution guide](CONTRIBUTING.md) and [repository working rules](AGENTS.md) before opening a pull request.
+
+Maintained by **[Xin Huang](https://github.com/HuangXin-erniu)**. See the [project contributors](https://github.com/HuangXin-erniu/agenthub-core/graphs/contributors).

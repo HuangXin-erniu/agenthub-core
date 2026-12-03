@@ -1,17 +1,32 @@
 # Contributing
 
-Keep this repository project-neutral. Do not submit private registrations, business code, databases, logs, datasets, model artifacts, credential files or copies of runtime deployments. Use temporary repositories and fictional identities in tests.
+Keep contributions reusable across projects.
 
-1. Make focused changes in a branch or isolated checkout.
-2. Preserve the documented CLI/configuration contract, or document an intentional compatibility change.
-3. Add behavioral tests for lifecycle, permissions, isolation or deployment changes.
-4. Run `python -m unittest discover -s tests -v` and `python scripts/audit_agenthub.py`.
-5. Review staged filenames and run `python scripts/check_release.py --staged` before committing. Run `python scripts/check_release.py --history` before pushing.
-6. Keep English and Simplified Chinese READMEs aligned, including language links and commands; do not repeat the runtime version outside `VERSION` and `CHANGELOG.md`.
-7. Explain the resulting behavior and validation in the pull request.
+## Report a bug or suggest a feature
 
-`release-files.json` is the exact public file allowlist. Update it deliberately when adding reusable source, documentation or tests; the scanner rejects unknown published paths, binary content and detected secrets. Avoid broad exclusions or disabling scanners to publish sensitive content. Git ignore rules are a convenience, not the release boundary.
+Use the [issue chooser](https://github.com/HuangXin-erniu/agenthub-core/issues/new/choose) to start a bug report or feature request. For a bug, include the runtime version, operating system, commands that reproduce it, and the expected and actual behavior. A minimal example using a temporary Git repository and a fictional registration helps maintainers reproduce the problem.
 
-Use a GitHub noreply email if you do not want to publish your personal address. Follow `.gitattributes` for line endings. CI has read-only repository permissions and runs the same checks on Windows and Linux. Do not run production deployment or authority smoke tests from CI.
+For a feature, describe the workflow, where it gets stuck, and what would let you finish it. For vulnerabilities, follow the [security reporting policy](SECURITY.md#reporting). Remove private registrations, hostnames, credentials, business code, state databases, datasets, model artifacts, deployment copies, and identifying details from any commands, logs, or attachments you share.
 
-Release tagging, version consistency and GitHub Releases follow [RELEASING.md](RELEASING.md).
+## Prepare a pull request
+
+1. Read the [repository working rules](AGENTS.md) and make a focused change in an isolated checkout or branch.
+2. Preserve the documented CLI and configuration contract, or explain the compatibility impact. Add regression coverage for changes to lifecycle, permissions, isolation, or deployment behavior. Use temporary repositories and fictional identities for tests.
+3. Keep English and Simplified Chinese READMEs aligned, including commands, links, and claims about project behavior. Follow the version policy in the [Core specification](docs/SPEC.md#10-version-and-documentation-policy).
+4. When adding a public file, list it in `release-files.json` and update the publication test. Review the staged filenames and content before committing.
+5. Use the [PR template](.github/pull_request_template.md) to explain the motivation, behavior change, compatibility impact, and validation.
+
+## Verify locally
+
+Run these commands from an isolated Core checkout with disposable registrations.
+
+```sh
+python scripts/audit_agenthub.py
+python -m unittest discover -s tests -v
+python scripts/check_release.py --staged
+python scripts/check_release.py --history
+```
+
+Run the staged scan after staging changes and the history scan before pushing. The release allowlist and scanner cover the public file set, credentials, and private paths. Review the staged content even when a path is ignored by Git.
+
+Use your GitHub `noreply` email if you want to keep your personal address private. Follow `.gitattributes` for line endings. CI runs on Windows and Linux with read-only repository permissions and uses disposable fixtures. The [release guide](RELEASING.md) covers versioning, tagging, and GitHub Releases.
