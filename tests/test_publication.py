@@ -169,6 +169,7 @@ class PublicationTests(unittest.TestCase):
             "src/agenthub/__init__.py",
             "src/agenthub/py.typed",
             "src/agenthub/schemas/task-contract.v2.schema.json",
+            "docs/QUICKSTART.md",
             "docs/SPEC.md",
             "tests/support.py",
             "tests/test_cli.py",
