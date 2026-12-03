@@ -1,19 +1,29 @@
-# AgentHub Core
+<h1 align="center">AgentHub Core</h1>
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+<p align="center"><strong>Coordinate AI-agent work from task assignment to Git integration.</strong></p>
 
-[![CI on main](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml?query=branch%3Amain)
-[Latest release](https://github.com/HuangXin-erniu/agenthub-core/releases/latest) · [MIT license](LICENSE)
+<p align="center">
+  A lightweight, decision-first control plane for engineering teams using Git.<br>Give each task a defined scope, a dedicated worktree, and a review trail.
+</p>
 
-**From decision to merge, keep AI-agent work traceable.**
+<p align="center">
+  <a href="#quickstart"><strong>Quickstart</strong></a> ·
+  <a href="docs/QUICKSTART.md">Task walkthrough</a> ·
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-AgentHub Core is a lightweight, decision-first control plane for engineering teams coordinating AI agents across Git repositories. It records who owns each task, what they can change, where they left off, and what evidence supports the result. [Run your first task](#quickstart) in a local demo repository.
+<p align="center">
+  <a href="https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI on main" src="https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <br>
+  <a href="https://github.com/HuangXin-erniu/agenthub-core/releases/latest">Latest release</a> ·
+  <a href="LICENSE">MIT license</a>
+</p>
 
 ## When to use it
 
-- **Several agents are working in parallel.** Publish an immutable task contract with a base commit, allowed paths, dependencies, and acceptance criteria. Each executor works in a dedicated Git worktree.
-- **Work moves between windows or devices.** Use checkpoints, session ownership, and device handoffs to resume a claim with its latest progress.
-- **A change needs review before integration.** Review the submitted commit or blocker against the contract, then close the task against verified Git integration. The audit log ties the outcome back to the decision.
+- **Parallel tasks.** Give each agent a task contract, allowed paths, and a dedicated Git worktree.
+- **Session handoffs.** Resume a claimed task from its checkpoint when work moves between windows or devices.
+- **Review and integration.** Review commits or blockers against the contract, then verify Git integration before closing the task.
 
 ## Install
 

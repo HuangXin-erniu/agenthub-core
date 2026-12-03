@@ -1,19 +1,29 @@
-# AgentHub Core
+<h1 align="center">AgentHub Core</h1>
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+<p align="center"><strong>从任务分派到 Git 集成，管理 AI Agent 的协作过程。</strong></p>
 
-[![main 分支的 CI 状态](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml?query=branch%3Amain)
-[最新版本](https://github.com/HuangXin-erniu/agenthub-core/releases/latest) · [MIT 许可证](LICENSE)
+<p align="center">
+  面向工程团队的轻量、决策先行的 Git 协作控制面。<br>每个任务都有明确的范围、专属工作树和可追溯的复核记录。
+</p>
 
-**从决策到合并，让 Agent 协作可追溯。**
+<p align="center">
+  <a href="#快速开始"><strong>快速开始</strong></a> ·
+  <a href="docs/QUICKSTART.md">任务演练</a> ·
+  <a href="README.md">English</a>
+</p>
 
-AgentHub Core 是面向工程团队的轻量、决策先行的控制面，适合协调多个 Git 仓库中的 AI Agent。它记录每项任务由谁负责、允许改哪些文件、工作进行到哪里，以及结果依据什么证据。按[快速开始](#快速开始)，即可在本地示例仓库运行第一个任务。
+<p align="center">
+  <a href="https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml?query=branch%3Amain"><img alt="main 分支的 CI 状态" src="https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <br>
+  <a href="https://github.com/HuangXin-erniu/agenthub-core/releases/latest">最新版本</a> ·
+  <a href="LICENSE">MIT 许可证</a>
+</p>
 
 ## 适用场景
 
-- **多个 Agent 并行工作。** 用不可变的任务合同约定基础提交、允许路径、依赖和验收条件，每个执行者在独立的 Git 工作树中执行。
-- **任务需要跨窗口或设备继续。** 通过 checkpoint、会话归属和设备交接，带着最新进度恢复已认领的任务。
-- **变更需要先复核再集成。** 对照合同复核提交或阻塞原因，核验 Git 集成后关单。审计记录将执行结果追溯到原始决策。
+- **多 Agent 并行。** 用任务合同划定允许修改的路径，每个任务在专属 Git 工作树中执行。
+- **会话交接。** 跨窗口或设备继续任务时，从已有 checkpoint 恢复进度。
+- **复核与集成。** 对照合同复核提交或阻塞原因，核验 Git 集成后关单。
 
 ## 安装
 
