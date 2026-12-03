@@ -1,5 +1,9 @@
 # Local task walkthrough · 本地任务演练
 
+Add a README to a demo repository using the AgentHub task workflow. By the end, the change will be on `main`, the task will be `closed`, and Git will list only the main worktree.
+
+用 AgentHub 的任务流程为示例仓库添加 README。完成后，变更会进入 `main`，任务状态为 `closed`，Git 工作树列表中只保留主工作树。
+
 Start with the demo directories from the [README quickstart](../README.md#quickstart). Run the commands below from the same parent directory. Save each JSON sample as a UTF-8 file in that directory.
 
 先按 [README 快速开始](../README.zh-CN.md#快速开始)创建示例目录。在同一个父目录运行以下命令，并将每段 JSON 保存为该目录下的 UTF-8 文件。

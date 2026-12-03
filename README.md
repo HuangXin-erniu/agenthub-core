@@ -1,53 +1,36 @@
-<h1 align="center">AgentHub Core</h1>
+# AgentHub Core
 
-<p align="center"><strong>Coordinate AI-agent work from task assignment to Git integration.</strong></p>
+AgentHub Core coordinates AI agents working in a Git repository. Define what each task may change, give it a dedicated Git worktree, and trace the approved change back to the decision that started it.
 
-<p align="center">
-  A lightweight, decision-first control plane for engineering teams using Git.<br>Give each task a defined scope, a dedicated worktree, and a review trail.
-</p>
-
-<p align="center">
-  <a href="#quickstart"><strong>Quickstart</strong></a> ·
-  <a href="docs/QUICKSTART.md">Task walkthrough</a> ·
-  <a href="README.zh-CN.md">简体中文</a>
-</p>
-
-<p align="center">
-  <a href="https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI on main" src="https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <br>
-  <a href="https://github.com/HuangXin-erniu/agenthub-core/releases/latest">Latest release</a> ·
-  <a href="LICENSE">MIT license</a>
-</p>
-
-## When to use it
-
-- **Parallel tasks.** Give each agent a task contract, allowed paths, and a dedicated Git worktree.
-- **Session handoffs.** Resume a claimed task from its checkpoint when work moves between windows or devices.
-- **Review and integration.** Review commits or blockers against the contract, then verify Git integration before closing the task.
+[Quickstart](#quickstart) · [简体中文](README.zh-CN.md)
 
 ## Install
 
-You need Python 3.10 or later and Git with worktree support. The quickstart runs in PowerShell or a POSIX shell. Remote clients also need OpenSSH. The runtime uses only the Python standard library.
+AgentHub Core requires Python 3.10+ and Git with worktree support. Remote clients also need OpenSSH. The runtime uses only the Python standard library.
 
-Download the `agenthub_core-…-py3-none-any.whl` asset from the [latest GitHub Release](https://github.com/HuangXin-erniu/agenthub-core/releases/latest). With uv, replace the placeholder with the downloaded file path.
+Download the `agenthub_core-…-py3-none-any.whl` asset from the [latest release](https://github.com/HuangXin-erniu/agenthub-core/releases/latest). Replace the placeholder below with the path to the downloaded wheel.
+
+### Using uv
 
 ```sh
 uv tool install "<downloaded wheel path>"
 agenthub --version
 ```
 
-With pip, run the following in an activated virtual environment.
+### Using pip
+
+Run the following in an activated virtual environment.
 
 ```sh
 python -m pip install "<downloaded wheel path>"
 agenthub --version
 ```
 
-From a source checkout, run `python agent_hub.py --version` directly. To use `python -m agenthub` from source, first install the checkout into your environment with `python -m pip install -e .`.
+From a source checkout, run `python agent_hub.py --version`. To use `python -m agenthub` from that checkout, install it into your environment first with `python -m pip install -e .`.
 
 ## Quickstart
 
-Start in a new empty directory. These commands create a demo Git repository and a separate local registration. The Git identity applies only to the demo commit.
+In a new empty directory, run the following in PowerShell or a POSIX shell. The commands create a demo repository, register it locally, and open the decider workbench. The Git identity in the example applies only to the initial commit.
 
 ```sh
 git init -b main demo-repo
@@ -57,27 +40,29 @@ agenthub --config ./demo-registration/project.json --device local doctor
 agenthub --config ./demo-registration/project.json --device local context decider
 ```
 
-The doctor response should contain `data.ok: true`. The context response should identify the project as `demo` and show an empty workbench. Continue with the [complete task walkthrough](docs/QUICKSTART.md) to publish, claim, review, and close your first task.
+Check that `doctor` returns `data.ok: true` and `context` shows project `demo` with an empty workbench. Then follow the [task walkthrough](docs/QUICKSTART.md) to take a change from decision to verified Git integration.
 
-## How work flows
+## How it works
 
-1. A **decider** records a decision and publishes a contract for an executor.
-2. The **executor** claims the task, works in its Git worktree, and submits a commit with evidence or records a blocker.
-3. A **reviewer** approves or requests rework. After approved work is integrated through the project's Git workflow, an **administrator** closes the task with integration evidence.
+1. **Define the task.** The decider records a decision and publishes a task contract with an assignee, a base commit, allowed paths, and acceptance criteria.
+2. **Execute and hand off.** The executor claims the task and works in its Git worktree. Checkpoints record progress, and a handoff lets the executor resume on another device. The executor submits a commit with evidence or records a blocker.
+3. **Review and close.** A reviewer checks the submission against the contract, then approves it or requests changes. After the team integrates the approved change through its Git workflow, an administrator closes the task with Git evidence. The audit log links the outcome to the original decision.
 
-Each project has one authority for its SQLite state and worktrees. Keep private registrations, project repositories, and state outside the public Core repository. Agent, device, and session IDs are workflow identifiers. Authentication and execution isolation are handled by the host environment. See the [trust boundary](docs/SPEC.md#1-scope-and-trust-boundary).
+Each project uses one authority host for its Git repository, worktrees, and SQLite state. Run the CLI locally or connect to the authority over SSH. See the [trust boundary](docs/SPEC.md#1-scope-and-trust-boundary) for how workflow roles relate to host access.
 
 ## Documentation
 
-- [Task walkthrough](docs/QUICKSTART.md) takes a local task from decision to close.
-- [Core specification](docs/SPEC.md) defines CLI output, contracts, roles, sessions, state, and deployment behavior.
-- [Project registration](docs/PROJECT_REGISTRATION.md) covers private configuration, remote authorities, and upgrades.
-- [Changelog](CHANGELOG.md) lists release changes. [Release process](RELEASING.md) documents verification and publication.
+- [Run the full task walkthrough](docs/QUICKSTART.md) to publish, claim, review, integrate, and close a demo task.
+- [Register a project](docs/PROJECT_REGISTRATION.md) to configure agents, devices, paths, and a local or remote authority.
+- [Read the Core specification](docs/SPEC.md) for contracts, CLI behavior, roles, task state, and deployment.
+- [Browse the changelog](CHANGELOG.md) for version changes or consult the [release process](RELEASING.md) for maintainer instructions.
 
-## Help and contributions
+## Support and contributions
 
-Use the [GitHub issue chooser](https://github.com/HuangXin-erniu/agenthub-core/issues/new/choose) for bug reports, documentation questions, and feature requests. Include the runtime version, OS, relevant command, and a minimal reproduction with private data removed. Follow the [security reporting policy](SECURITY.md#reporting) for vulnerabilities.
+- [Report a bug or suggest a feature](https://github.com/HuangXin-erniu/agenthub-core/issues/new/choose) using the issue forms.
+- [Report a security issue](SECURITY.md#reporting) using the security reporting policy.
+- [Contribute a change](CONTRIBUTING.md) using the contribution guide and the [repository working rules](AGENTS.md).
 
-Read the [contribution guide](CONTRIBUTING.md) and [repository working rules](AGENTS.md) before opening a pull request.
+[![CI on main](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml?query=branch%3Amain) · [MIT license](LICENSE)
 
-Maintained by **[Xin Huang](https://github.com/HuangXin-erniu)**. See the [project contributors](https://github.com/HuangXin-erniu/agenthub-core/graphs/contributors).
+Maintained by **[Xin Huang](https://github.com/HuangXin-erniu)** with help from the [project contributors](https://github.com/HuangXin-erniu/agenthub-core/graphs/contributors).
