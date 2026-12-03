@@ -1,0 +1,52 @@
+name: Bug report
+description: Report unexpected AgentHub Core behavior. 提交缺陷与复现步骤。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use the [security reporting policy](https://github.com/HuangXin-erniu/agenthub-core/blob/main/SECURITY.md#reporting) for vulnerabilities.
+        Remove credentials, private registrations, hostnames, and task data before posting.
+
+        漏洞请通过上面的安全报告入口提交。请先移除凭据、私有注册、主机名和任务数据。
+  - type: input
+    id: version
+    attributes:
+      label: AgentHub version
+      description: Include the output of agenthub --version. 请填写运行时版本。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system and Python
+      description: Include OS, Python version, and local or SSH mode. 请填写系统、Python 版本和连接方式。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Use a minimal example with a disposable repository and a fictional registration. 请提供可在临时仓库复现的步骤。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: 请描述预期结果。
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the error code if available. 请描述实际结果，并附上可用的错误码。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs
+      description: Optional. Include only relevant excerpts with private details removed. 选填，请只提供脱敏后的相关片段。
+    validations:
+      required: false

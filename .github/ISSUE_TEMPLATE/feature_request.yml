@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest an improvement to AgentHub Core or its documentation. 提出功能或文档改进建议。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use the [security reporting policy](https://github.com/HuangXin-erniu/agenthub-core/blob/main/SECURITY.md#reporting) for vulnerabilities.
+        Remove credentials, private registrations, hostnames, and task data from your examples.
+
+        漏洞请通过上面的安全报告入口提交。请先移除示例中的凭据、私有注册、主机名和任务数据。
+  - type: textarea
+    id: use-case
+    attributes:
+      label: Use case
+      description: Describe who is doing the work and in what workflow. 请描述使用者和所在的协作流程。
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Current difficulty
+      description: Explain where the workflow gets stuck today. 请描述当前遇到的困难。
+    validations:
+      required: true
+  - type: textarea
+    id: desired-behavior
+    attributes:
+      label: Desired behavior
+      description: Describe the outcome that would solve the problem. 请描述什么样的结果能解决问题。
+    validations:
+      required: true

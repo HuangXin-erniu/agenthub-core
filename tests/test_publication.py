@@ -165,6 +165,9 @@ class PublicationTests(unittest.TestCase):
     def test_manifest_matches_the_intended_public_surface(self):
         manifest = set(release.load_manifest((ROOT / "release-files.json").read_bytes()))
         for required in (
+            ".github/ISSUE_TEMPLATE/bug_report.yml",
+            ".github/ISSUE_TEMPLATE/feature_request.yml",
+            ".github/pull_request_template.md",
             "agent_hub.py",
             "src/agenthub/__init__.py",
             "src/agenthub/py.typed",
