@@ -28,6 +28,7 @@
   "scripts/smoke_project.py",
   "src/agenthub/__init__.py",
   "src/agenthub/__main__.py",
+  "src/agenthub/arguments.py",
   "src/agenthub/cli.py",
   "src/agenthub/config.py",
   "src/agenthub/constants.py",

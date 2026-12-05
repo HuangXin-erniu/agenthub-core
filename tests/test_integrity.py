@@ -149,7 +149,7 @@ class IntegrityTests(HubFixture):
     def test_supersede_rollback_keeps_old_task_ready(self):
         self.decide()
         self.post(self.packet("T-1"))
-        with mock.patch.object(hub, "record", side_effect=hub.HubError("git.error", "audit unavailable")):
+        with mock.patch("agenthub.db.record", side_effect=hub.HubError("git.error", "audit unavailable")):
             with self.assertRaises(hub.HubError):
                 self.call("--device", "client_primary", "supersede", "admin_agent", "T-1",
                           "--spec", json.dumps(self.packet("T-2")), "--reason", "better")
@@ -168,7 +168,7 @@ class IntegrityTests(HubFixture):
         self.write_config(value)
         self.decide()
         self.post(self.packet("TASK-001", chain_id="CHN-0001"))
-        with mock.patch.object(hub, "record", side_effect=hub.HubError("git.error", "audit unavailable")):
+        with mock.patch("agenthub.db.record", side_effect=hub.HubError("git.error", "audit unavailable")):
             with self.assertRaises(hub.HubError):
                 self.post(self.packet("TASK-002", chain_id="CHN-0002"))
         self.post(self.packet("TASK-002", chain_id="CHN-0002"))
@@ -198,14 +198,32 @@ class IntegrityTests(HubFixture):
         file = self.root / "packet.json"
         payload = self.packet(objective="测" * 3000)
         file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        ignored = self.root / "unused.json"
         with mock.patch.object(hub.subprocess, "run") as run:
             run.return_value.returncode = 255
-            code = hub.run(["--config", str(self.config), "--device", "client_primary",
-                            "post", "admin_agent", f"--spec=@{file}"])
+            code = hub.run(["--conf", str(self.config), "--dev=client_primary",
+                            "post", "admin_agent", "--spec", f"@{ignored}", f"--sp=@{file}"])
         self.assertEqual(code, 255)
         run.assert_called_once()
         self.assertIn("-T", run.call_args.args[0])
-        self.assertEqual(json.loads(json.loads(run.call_args.kwargs["input"])["argv"][2].split("=", 1)[1]), payload)
+        forwarded = json.loads(run.call_args.kwargs["input"])["argv"]
+        self.assertEqual(forwarded[:2], ["post", "admin_agent"])
+        self.assertEqual(len(forwarded), 3)
+        self.assertEqual(json.loads(forwarded[2].split("=", 1)[1]), payload)
+        self.assertFalse(self.state.exists())
+
+    def test_local_json_option_only_reads_effective_argument(self):
+        self.decide()
+        file = self.root / "task packet.json"
+        file.write_text(json.dumps(self.packet()), encoding="utf-8")
+        posted = self.call("--device", "client_primary", "post", "admin_agent",
+                           "--spec", "@missing.json", "--sp", f"@{file}")
+        self.assertEqual(posted["id"], "T-1")
+
+    def test_missing_effective_json_file_does_not_open_state(self):
+        error = self.call_error("--device", "client_primary", "post", "admin_agent",
+                                "--sp", f"@{self.root / 'missing.json'}")
+        self.assertEqual(error.code, "input.invalid")
         self.assertFalse(self.state.exists())
 
     @unittest.skipUnless(os.name == "nt", "real Windows cmd launcher")

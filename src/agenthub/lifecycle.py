@@ -118,13 +118,7 @@ def do_claim(
         if task_id:
             packet = claim_task(conn, config, agent, device, db.load_task(conn, task_id), session, lease_minutes)
         else:
-            rows = conn.execute(
-                "SELECT * FROM tasks WHERE assignee=? AND status='ready' AND claimed_by IS NULL "
-                "ORDER BY priority,created_at,task_id",
-                (agent,),
-            ).fetchall()
-            for row in rows:
-                state = contracts.dependency_state(conn, row)
+            for row, state in contracts.ready_task_candidates(conn, agent):
                 if not state["satisfied"]:
                     skipped.append({
                         "task_id": row["task_id"],

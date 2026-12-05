@@ -6,10 +6,12 @@ import json
 import math
 import re
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import db, git_ops
+from .arguments import JSON_OPTIONS, split_command
 from .config import has_executor_role, max_contract_bytes, session_policy, task_limit
 from .constants import (
     CONTRACT_FIELDS,
@@ -70,12 +72,20 @@ def lease_state(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def resolve_json_file(raw: str, label: str) -> str:
+    if not raw.startswith("@"):
+        return raw
+    try:
+        contents = Path(raw[1:]).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise HubError("input.invalid", tr("err.input.read_at", label=label, exc=exc)) from exc
+    if contents.startswith("@"):
+        raise HubError("input.invalid", tr("err.input.json_object", label=label))
+    return contents
+
+
 def read_json_argument(raw: str, label: str, limit: int = MAX_CONTRACT_BYTES) -> dict[str, Any]:
-    if raw.startswith("@"):
-        try:
-            raw = Path(raw[1:]).read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            raise HubError("input.invalid", tr("err.input.read_at", label=label, exc=exc)) from exc
+    raw = resolve_json_file(raw, label)
     if len(raw.encode("utf-8")) > limit:
         raise HubError("contract.budget", tr("err.input.budget", label=label, limit=limit))
     try:
@@ -88,27 +98,38 @@ def read_json_argument(raw: str, label: str, limit: int = MAX_CONTRACT_BYTES) ->
 
 
 def expand_at_files(argv: list[str], *, allow_files: bool = True) -> list[str]:
-    expanded = list(argv)
-    flags = {"--spec", "--progress", "--result"}
-    for index, argument in enumerate(argv):
+    if not argv:
+        return []
+    command = split_command(argv)
+    return argv[:len(argv) - len(command)] + expand_command_files(command, allow_files=allow_files)
+
+
+def expand_command_files(argv: list[str], *, allow_files: bool = True) -> list[str]:
+    option = JSON_OPTIONS.get(argv[0])
+    if option is None:
+        return argv
+    # The CLI has already validated abbreviations and option values. Like argparse,
+    # take the last occurrence of the option before the positional delimiter.
+    spans: list[tuple[int, int]] = []
+    raw = ""
+    for index, argument in enumerate(argv[1:], start=1):
         if argument == "--":
             break
         flag, equals, value = argument.partition("=")
-        if flag not in flags:
+        if len(flag) <= 2 or not flag.startswith("--") or not option.startswith(flag):
             continue
-        value_index = index if equals else index + 1
-        if value_index >= len(argv):
-            continue
-        raw = value if equals else argv[value_index]
-        if not raw.startswith("@"):
-            continue
-        if not allow_files:
-            raise HubError("input.invalid", tr("err.input.rpc_shape"))
-        try:
-            contents = Path(raw[1:]).read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            raise HubError("input.invalid", tr("err.input.expand_at", flag=flag, exc=exc)) from exc
-        expanded[value_index] = f"{flag}={contents}" if equals else contents
+        end = index + (1 if equals else 2)
+        if end <= len(argv):
+            spans.append((index, end))
+            raw = value if equals else argv[index + 1]
+    if not spans:
+        return argv
+    if not allow_files and raw.startswith("@"):
+        raise HubError("input.invalid", tr("err.input.rpc_shape"))
+    raw = resolve_json_file(raw, option)
+    expanded = argv.copy()
+    for start, end in reversed(spans):
+        expanded[start:end] = [f"{option}={raw}"] if start == spans[-1][0] else []
     return expanded
 
 
@@ -365,6 +386,18 @@ def dependency_state(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
         items.append({"task_id": task_id, "status": dependency["status"] if dependency else "missing"})
     unmet = [item for item in items if item["status"] != "closed"]
     return {"satisfied": not unmet, "items": items, "unmet": unmet}
+
+
+def ready_task_candidates(
+    conn: sqlite3.Connection, agent: str
+) -> Iterator[tuple[sqlite3.Row, dict[str, Any]]]:
+    rows = conn.execute(
+        "SELECT * FROM tasks WHERE assignee=? AND status='ready' AND claimed_by IS NULL "
+        "ORDER BY priority,created_at,task_id",
+        (agent,),
+    )
+    for row in rows:
+        yield row, dependency_state(conn, row)
 
 
 def dependency_closure(conn: sqlite3.Connection, task_ids: list[str]) -> set[str]:

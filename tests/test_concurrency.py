@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import sys
@@ -211,6 +212,72 @@ class ConcurrencyTests(HubFixture):
         status = self.call("--device", "authority", "status", "worker_a", "--mine")
         self.assertEqual({task["status"] for task in status["tasks"]}, {"in_progress"})
 
+    def test_ready_selection_preserves_priority_and_dependency_exclusions(self):
+        self.decide()
+        self.post("T-PENDING", "worker_b")
+        super().post(self.packet("T-BLOCKED", priority=1, depends_on=["T-PENDING"]))
+        self.post("T-LATER", priority=30)
+        self.post("T-FIRST", priority=10)
+        prefix = ("--device", "authority", "--session", "window")
+        next_task = self.call(*prefix, "next", "worker_a", "--available")
+        context = self.call(*prefix, "context", "worker_a")
+        claimed = self.claim(session="window")
+        self.assertEqual(next_task["task"]["id"], "T-FIRST")
+        self.assertEqual(context["focus"]["id"], "T-FIRST")
+        self.assertEqual(claimed["task"]["id"], "T-FIRST")
+        self.assertEqual(context["excluded"], next_task["excluded"])
+        self.assertEqual(next_task["excluded"][0]["reason"], "dependencies_unmet")
+        self.assertEqual(claimed["skipped"], [{
+            "task_id": "T-BLOCKED", "reason": "dependencies_unmet",
+            "dependencies": [{"task_id": "T-PENDING", "status": "ready"}],
+        }])
+
+    def test_steady_state_readers_can_run_while_writer_holds_lock(self):
+        from agenthub import db
+
+        self.decide()
+        self.post("T-1")
+        real_connect = db.connect
+
+        def connect_without_waiting(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.execute("PRAGMA busy_timeout=0")
+            return conn
+
+        with contextlib.closing(real_connect(self.state)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with mock.patch("agenthub.db.connect", side_effect=connect_without_waiting):
+                for args in (
+                    ("status", "admin_agent"),
+                    ("context", "admin_agent"),
+                    ("next", "worker_a"),
+                    ("show", "admin_agent", "T-1"),
+                    ("audit", "admin_agent"),
+                ):
+                    with self.subTest(command=args[0]):
+                        self.call("--device", "client_primary", *args)
+
+    def test_context_reads_focus_and_counts_from_one_snapshot(self):
+        from agenthub import git_ops
+
+        self.decide()
+        self.post("T-1")
+        self.claim("T-1", session="window")
+        repository_snapshot = git_ops.repository_snapshot
+
+        def release_during_context(config):
+            self.call("--device", "client_primary", "release", "admin_agent", "T-1", "--reason", "fixture")
+            return repository_snapshot(config)
+
+        with mock.patch("agenthub.git_ops.repository_snapshot", side_effect=release_during_context):
+            result = self.call("--device", "authority", "--session", "window", "context", "worker_a")
+        self.assertEqual(result["focus"]["status"], "in_progress")
+        self.assertEqual(result["counts"]["in_progress"], 1)
+        self.assertEqual(result["counts"]["ready"], 0)
+        self.assertEqual(result["concurrency"]["active"], 1)
+        status = self.call("--device", "authority", "status", "worker_a")
+        self.assertEqual(status["tasks"][0]["status"], "ready")
+
     def test_close_rolls_back_when_the_audit_write_fails(self):
         self.decide()
         self.post("T-1")
@@ -220,7 +287,7 @@ class ConcurrencyTests(HubFixture):
                   "--action", "approve", "--note", "ok")
         git(self.repo, "merge", "--ff-only", "agenthub/T-1")
         merged = git(self.repo, "rev-parse", "HEAD")
-        with mock.patch.object(hub, "record", side_effect=hub.HubError("git.error", "audit unavailable")):
+        with mock.patch("agenthub.db.record", side_effect=hub.HubError("git.error", "audit unavailable")):
             with self.assertRaises(hub.HubError):
                 self.call("--device", "client_primary", "close", "admin_agent", "T-1",
                           "--merge-commit", merged, "--target-branch", "main", "--note", "integrated")
@@ -232,7 +299,7 @@ class ConcurrencyTests(HubFixture):
         self.post("T-1")
         self.claim("T-1")
         progress = json.dumps({"summary": "half", "next_step": "finish", "evidence": []})
-        with mock.patch.object(hub, "record", side_effect=hub.HubError("git.error", "audit unavailable")):
+        with mock.patch("agenthub.db.record", side_effect=hub.HubError("git.error", "audit unavailable")):
             with self.assertRaises(hub.HubError):
                 self.call("--device", "authority", "checkpoint", "worker_a", "T-1", "--progress", progress)
         shown = self.call("--device", "authority", "show", "worker_a", "T-1")
