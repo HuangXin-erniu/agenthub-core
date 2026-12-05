@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
 from support import HubFixture
 
@@ -40,6 +41,34 @@ class AciOutputTests(HubFixture):
         sum_status = self.call("--device", "client_primary", "status", "admin_agent", "--view", "summary")
         self.assertNotIn("lease", sum_status["tasks"][0])
         self.assertIn("status", sum_status["tasks"][0])
+
+    def test_task_summary_skips_full_view_probes(self):
+        from agenthub import git_ops, queries
+
+        self.add_agent("hybrid", ["executor", "decider"], devices=["authority"])
+        self.decide()
+        self.post(self.packet(assignee="hybrid"))
+        self.claim_task(agent="hybrid", session="window")
+        prefix = ("--device", "authority", "--session", "window")
+        self.call(*prefix, "checkpoint", "hybrid", "T-1", "--progress",
+                  json.dumps({"summary": "in progress", "next_step": "continue"}))
+        full = self.call(*prefix, "show", "hybrid", "T-1")
+        with (
+            mock.patch("agenthub.contracts.dependents_of") as dependents,
+            mock.patch("agenthub.contracts.dependency_freshness") as freshness,
+            mock.patch("agenthub.queries.previous_checkpoint") as previous,
+            mock.patch("agenthub.git_ops.git", wraps=git_ops.git) as git,
+        ):
+            shown = self.call(*prefix, "show", "hybrid", "T-1", "--view", "summary")
+            git.assert_not_called()
+            context = self.call(*prefix, "context", "hybrid", "--view", "summary")
+        dependents.assert_not_called()
+        freshness.assert_not_called()
+        previous.assert_not_called()
+        self.assertTrue(git.call_args_list)
+        self.assertTrue(all("cwd" not in call.kwargs for call in git.call_args_list))
+        self.assertEqual(shown["task"], queries._summarize_packet(full["task"]))
+        self.assertEqual(context["focus"], shown["task"])
 
     def test_error_hints_surface_in_json_and_text_modes(self):
         self.decide()

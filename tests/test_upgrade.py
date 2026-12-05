@@ -10,8 +10,10 @@ import os
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -148,8 +150,6 @@ class DeployScriptTests(unittest.TestCase):
         self.assertFalse((self.root / "nested/pkg/runtime.py").exists())
 
     def test_distinct_staging_and_concurrent_deployments(self):
-        from concurrent.futures import ThreadPoolExecutor
-
         self.live_launcher()
         request1 = dict(self.request)
         stage1 = self.prepared()
@@ -170,6 +170,68 @@ class DeployScriptTests(unittest.TestCase):
         live = launcher.read_bytes()
         worker.execute({**self.request, "operation": "rollback", "generation": uuid.uuid4().hex})
         self.assertEqual({live, launcher.read_bytes()}, {b"new launcher", payload})
+
+    def test_verify_refuses_matching_files_until_pending_generation_is_recovered(self):
+        launcher = self.live_launcher()
+        self.prepared()
+        worker.execute({**self.request, "operation": "deploy"})
+        self.request["generation"] = uuid.uuid4().hex
+        self.prepared()
+        with mock.patch.object(worker, "self_check", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                worker.execute({**self.request, "operation": "deploy"})
+
+        journal_path = self.meta / worker.JOURNAL
+        journal = journal_path.read_bytes()
+        self.assertEqual(launcher.read_bytes(), b"new launcher")
+        self.assertEqual((self.root / "nested/pkg/runtime.py").read_bytes(), b"new runtime")
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            deploy.call_worker({**self.request, "operation": "verify"}, {}, True)
+        self.assertEqual(failure.exception.returncode, 1)
+        self.assertIn(b"needs recovery", failure.exception.stderr)
+        self.assertEqual(journal_path.read_bytes(), journal)
+
+        worker.execute({**self.request, "operation": "rollback", "generation": uuid.uuid4().hex})
+        self.assertIsNone(json.loads(journal_path.read_bytes())["pending"])
+        self.assertEqual(launcher.read_bytes(), b"old launcher")
+        self.assertFalse((self.root / "nested/pkg/runtime.py").exists())
+
+    def test_verify_waits_for_activation_to_commit(self):
+        self.live_launcher()
+        self.prepared()
+        activating = threading.Event()
+        verifying = threading.Event()
+        finish_activation = threading.Event()
+        lock = worker.deployment_lock
+
+        def self_check(*args):
+            activating.set()
+            if not finish_activation.wait(10):
+                raise RuntimeError("test activation was not released")
+            return "self-check ok"
+
+        @contextlib.contextmanager
+        def observe_lock(path):
+            if activating.is_set():
+                verifying.set()
+            with lock(path):
+                yield
+
+        with (
+            mock.patch.object(worker, "self_check", side_effect=self_check),
+            mock.patch.object(worker, "deployment_lock", side_effect=observe_lock),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            deploy_job = pool.submit(worker.execute, {**self.request, "operation": "deploy"})
+            try:
+                self.assertTrue(activating.wait(5))
+                verify_job = pool.submit(worker.execute, {**self.request, "operation": "verify"})
+                self.assertTrue(verifying.wait(5))
+                self.assertFalse(verify_job.done())
+            finally:
+                finish_activation.set()
+            deploy_job.result(timeout=5)
+            self.assertTrue(all(row["match"] for row in verify_job.result(timeout=5)["files"]))
 
     def test_legacy_rollback_requires_a_complete_mapping(self):
         launcher = self.live_launcher()
@@ -193,8 +255,9 @@ class DeployScriptTests(unittest.TestCase):
             db.close()
         original = self.state.read_bytes()
         self.prepared()
-        with self.assertRaisesRegex(RuntimeError, "cannot confirm"):
-            worker.execute({**self.request, "operation": "deploy", "require_idle": True})
+        for operation in ("preview", "verify", "deploy", "rollback"):
+            with self.subTest(operation=operation), self.assertRaisesRegex(RuntimeError, "cannot confirm"):
+                worker.execute({**self.request, "operation": operation, "require_idle": True})
         for name in ("state.db", "state.db-wal", "state.db-shm", "state.db-journal"):
             with self.assertRaisesRegex(ValueError, "protected"):
                 worker.execute({**self.request, "operation": "verify", "entries": [
@@ -205,6 +268,22 @@ class DeployScriptTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 deploy.main(["--project", "demo", "--reset-state"])
             call.assert_not_called()
+
+    def test_require_idle_checks_unfinished_tasks_and_allows_missing_state(self):
+        request = {**self.request, "require_idle": True}
+        self.assertEqual(worker.execute({**request, "operation": "preview"})["active_tasks"], [])
+        self.assertFalse(self.meta.exists())
+        self.assertEqual(worker.execute({**request, "operation": "verify"})["active_tasks"], [])
+        self.assertFalse(self.state.exists())
+        self.prepared()
+        with contextlib.closing(sqlite3.connect(self.state)) as conn, conn:
+            conn.execute("CREATE TABLE tasks(task_id,status,assignee,claimed_by)")
+            conn.execute("INSERT INTO tasks VALUES('T-1','ready','worker',NULL)")
+        before = self.state.read_bytes()
+        for operation in ("preview", "verify", "deploy", "rollback"):
+            with self.subTest(operation=operation), self.assertRaisesRegex(RuntimeError, "T-1"):
+                worker.execute({**request, "operation": operation})
+        self.assertEqual(self.state.read_bytes(), before)
 
     def test_load_entries_expands_package_from_shim(self):
         entries = deploy.load_entries(ROOT / "templates", {"deployment": {"managed_files": [

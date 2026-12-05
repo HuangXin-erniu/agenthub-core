@@ -122,8 +122,13 @@ def latest_review(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | No
 
 
 def task_summary(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    return _task_summary(row, contracts.task_contract(row), current_result(conn, row))
+
+
+def _task_summary(
+    row: sqlite3.Row, contract: dict[str, Any], result: dict[str, Any] | None
+) -> dict[str, Any]:
     lease = contracts.lease_state(row)
-    contract = contracts.task_contract(row)
     summary: dict[str, Any] = {
         "id": row["task_id"],
         "title": row["title"],
@@ -145,7 +150,6 @@ def task_summary(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "base_commit": row["base_commit"],
         "updated_at": row["updated_at"],
     }
-    result = current_result(conn, row)
     computed = result.get("gates") if isinstance(result, dict) else None
     if isinstance(computed, list) and computed:
         passed = sum(1 for gate in computed if isinstance(gate, dict) and gate.get("passed") is True)
@@ -192,11 +196,14 @@ def review_queue_entry(row: sqlite3.Row, agent: str) -> dict[str, Any]:
 
 
 def task_packet(
-    conn: sqlite3.Connection, row: sqlite3.Row, config: dict[str, Any], session: str | None = None
+    conn: sqlite3.Connection, row: sqlite3.Row, config: dict[str, Any], session: str | None = None,
+    *, view: str = "full",
 ) -> dict[str, Any]:
     generation = row["claim_generation"]
     contract = contracts.task_contract(row)
-    packet: dict[str, Any] = task_summary(conn, row) | {
+    result = current_result(conn, row)
+    dependencies = contracts.dependency_state(conn, row)
+    packet: dict[str, Any] = _task_summary(row, contract, result) | {
         "contract": contract,
         "worktree_path": row["worktree_path"],
         "ownership": {
@@ -206,12 +213,13 @@ def task_packet(
         },
         "checkpoint": latest_checkpoint(conn, row["task_id"], generation),
         "latest_review": latest_review(conn, row["task_id"]),
-        "dependents": contracts.dependents_of(conn, row["task_id"]),
-        "result": current_result(conn, row),
+        "dependencies": dependencies,
     }
-    dependencies = contracts.dependency_state(conn, row)
+    if view == "summary":
+        return _summarize_packet(packet)
     dependencies["stale_base"] = contracts.dependency_freshness(conn, config, row, dependencies)
-    packet["dependencies"] = dependencies
+    packet["dependents"] = contracts.dependents_of(conn, row["task_id"])
+    packet["result"] = result
     if config.get("execution", {}).get("artifact_root"):
         packet["artifact_root"] = config["execution"]["artifact_root"]
     older = previous_checkpoint(conn, row["task_id"], generation)
@@ -391,84 +399,44 @@ def executor_task_row(
 ) -> tuple[sqlite3.Row | None, list[dict[str, Any]]]:
     """Pick one task for a window without ever handing it another window's claim."""
 
-    def dependency_exclusion(candidate: sqlite3.Row, state: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "task_id": candidate["task_id"],
-            "session": candidate["claim_session"],
-            "status": candidate["status"],
-            "reason": "dependencies_unmet",
-            "dependencies": state["unmet"],
-        }
-
-    if available:
-        rows = conn.execute(
-            "SELECT * FROM tasks WHERE assignee=? AND status='ready' AND claimed_by IS NULL "
-            "ORDER BY priority,created_at,task_id",
-            (agent,),
-        ).fetchall()
-        excluded: list[dict[str, Any]] = []
-        for row in rows:
-            state = contracts.dependency_state(conn, row)
-            if not state["satisfied"]:
-                excluded.append(dependency_exclusion(row, state))
-                continue
-            return row, excluded[:10]
-        return None, excluded[:10]
-    if session:
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE assignee=? AND claim_session=? "
-            "AND status IN ('in_progress','blocked','review') "
+    excluded: list[dict[str, Any]] = []
+    if not available:
+        params = [agent]
+        session_filter = ""
+        if session:
+            session_filter = "AND claim_session=? "
+            params.append(session)
+        current = conn.execute(
+            "SELECT * FROM tasks WHERE assignee=? AND status IN ('in_progress','blocked','review') "
+            + session_filter +
             "ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 ELSE 2 END,"
-            "priority,created_at,task_id LIMIT 1",
-            (agent, session),
-        ).fetchone()
-        if row:
-            return row, []
-        rows = conn.execute(
-            "SELECT * FROM tasks WHERE assignee=? AND status='ready' AND claimed_by IS NULL "
-            "ORDER BY priority,created_at,task_id",
-            (agent,),
-        ).fetchall()
-        excluded = []
-        for row in rows:
-            state = contracts.dependency_state(conn, row)
-            if not state["satisfied"]:
-                excluded.append(dependency_exclusion(row, state))
-                continue
-            return row, excluded[:10]
-        return None, excluded[:10]
-    rows = conn.execute(
-        "SELECT * FROM tasks WHERE assignee=? AND status IN ('in_progress','blocked','review','ready') "
-        "ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 WHEN 'review' THEN 2 ELSE 3 END,"
-        "priority,created_at,task_id",
-        (agent,),
-    ).fetchall()
-    excluded = []
-    required = session_policy(config) == "required"
-    for row in rows:
-        if row["claim_session"]:
+            "priority,created_at,task_id",
+            params,
+        )
+        required = session_policy(config) == "required"
+        for row in current:
+            if session or (not row["claim_session"] and not required):
+                return row, excluded
+            if len(excluded) < 10:
+                excluded.append({
+                    "task_id": row["task_id"],
+                    "session": row["claim_session"],
+                    "status": row["status"],
+                    "reason": "session_owned" if row["claim_session"] else "session_required",
+                })
+
+    for row, state in contracts.ready_task_candidates(conn, agent):
+        if state["satisfied"]:
+            return row, excluded
+        if len(excluded) < 10:
             excluded.append({
                 "task_id": row["task_id"],
                 "session": row["claim_session"],
                 "status": row["status"],
-                "reason": "session_owned",
+                "reason": "dependencies_unmet",
+                "dependencies": state["unmet"],
             })
-            continue
-        if required and row["status"] != "ready":
-            excluded.append({
-                "task_id": row["task_id"],
-                "session": None,
-                "status": row["status"],
-                "reason": "session_required",
-            })
-            continue
-        if row["status"] == "ready":
-            state = contracts.dependency_state(conn, row)
-            if not state["satisfied"]:
-                excluded.append(dependency_exclusion(row, state))
-                continue
-        return row, excluded[:10]
-    return None, excluded[:10]
+    return None, excluded
 
 
 def do_context(
@@ -492,9 +460,7 @@ def do_context(
     if executor:
         row, excluded = executor_task_row(conn, config, agent, session)
         if row:
-            focus = task_packet(conn, row, config, session)
-            if view == "summary":
-                focus = _summarize_packet(focus)
+            focus = task_packet(conn, row, config, session, view=view)
     decision_rows = conn.execute(
         "SELECT decision_key,summary,rationale,decided_by,updated_at FROM decisions "
         "ORDER BY updated_at DESC LIMIT 5"
@@ -593,9 +559,8 @@ def do_show(
         raise HubError("identity.permission", tr("err.identity.show_scope"))
     if submissions < 0 or submissions > MAX_SUBMISSIONS:
         raise HubError("input.invalid", tr("err.input.submissions_range", max_submissions=MAX_SUBMISSIONS))
-    packet = task_packet(conn, row, config, session)
     return {
-        "task": _summarize_packet(packet) if view == "summary" else packet,
+        "task": task_packet(conn, row, config, session, view=view),
         "submissions": submission_history(conn, task_id, submissions, summary_only=(view == "summary")),
     }
 

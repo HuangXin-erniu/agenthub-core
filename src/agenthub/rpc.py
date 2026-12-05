@@ -8,7 +8,9 @@ import subprocess
 import sys
 from typing import Any
 
+from .arguments import split_command as split_command
 from .constants import PUBLIC_COMMANDS
+from .contracts import expand_command_files
 from .db import json_dump
 from .errors import HubError
 from .i18n import tr
@@ -24,29 +26,6 @@ def ssh_argv(remote: dict[str, Any], *, stdin: bool = False) -> list[str]:
     for option in remote.get("ssh_options", _DEFAULT_SSH_OPTIONS):
         command.extend(["-o", str(option)])
     return [*command, "--", str(remote["ssh_host"])]
-
-
-def split_command(argv: list[str]) -> list[str]:
-    """Return the subcommand suffix of an argv that starts with global options."""
-    value_options = {"--project", "--config", "--state", "--device", "--session", "--lang"}
-    flag_options = {"--local", "--text", "--json", "--compact"}
-    index = 0
-    while index < len(argv):
-        token = argv[index]
-        if token in value_options:
-            index += 2
-            continue
-        if token in flag_options:
-            index += 1
-            continue
-        if any(token.startswith(option + "=") for option in value_options):
-            index += 1
-            continue
-        if token.startswith("-"):
-            index += 1
-            continue
-        return argv[index:]
-    raise HubError("input.invalid", tr("err.input.missing_command"))
 
 
 def proxy_to_authority(
@@ -69,7 +48,7 @@ def proxy_to_authority(
         "device": device,
         "session": session,
         "text": text_mode,
-        "argv": split_command(argv),
+        "argv": expand_command_files(split_command(argv)),
     }
     if lang:
         payload_obj["lang"] = lang
