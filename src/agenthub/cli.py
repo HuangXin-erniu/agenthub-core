@@ -11,6 +11,7 @@ from typing import Any
 
 from . import config as config_mod
 from . import contracts, db, lifecycle, queries, render, rpc, tooling
+from .arguments import JSON_OPTIONS, add_global_options
 from .constants import MERGE_STRATEGIES, PUBLIC_COMMANDS, SCHEMA_VERSION, SUPPORTED_LANGS, VERSION, VIEW_MODES
 from .errors import HubError
 from .i18n import reset_lang, resolve_lang, set_lang, tr
@@ -27,16 +28,7 @@ def _configure_stdio() -> None:
 
 def parser() -> argparse.ArgumentParser:
     value = argparse.ArgumentParser(description=f"AgentHub v{VERSION}")
-    value.add_argument("--project")
-    value.add_argument("--config")
-    value.add_argument("--state")
-    value.add_argument("--device", default=os.environ.get("AGENTHUB_DEVICE"))
-    value.add_argument("--session", default=os.environ.get("AGENTHUB_SESSION"))
-    value.add_argument("--lang")
-    value.add_argument("--compact", action="store_true", help="emit single-line compact JSON")
-    value.add_argument("--local", action="store_true", help=argparse.SUPPRESS)
-    value.add_argument("--text", action="store_true", help="human-readable output")
-    value.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    add_global_options(value)
     value.add_argument("--version", action="version", version=f"AgentHub {VERSION}")
     subs = value.add_subparsers(
         dest="command", required=True, metavar="{" + ",".join(PUBLIC_COMMANDS) + "}"
@@ -68,7 +60,7 @@ def parser() -> argparse.ArgumentParser:
 
     post = subs.add_parser("post")
     post.add_argument("agent")
-    post.add_argument("--spec", required=True)
+    post.add_argument(JSON_OPTIONS["post"], required=True)
     post.add_argument("--dry-run", action="store_true", help="validate the contract without publishing it")
 
     claim = subs.add_parser("claim")
@@ -91,7 +83,7 @@ def parser() -> argparse.ArgumentParser:
     checkpoint = subs.add_parser("checkpoint")
     checkpoint.add_argument("agent")
     checkpoint.add_argument("task_id")
-    checkpoint.add_argument("--progress", required=True)
+    checkpoint.add_argument(JSON_OPTIONS["checkpoint"], required=True)
 
     heartbeat = subs.add_parser("heartbeat")
     heartbeat.add_argument("agent")
@@ -102,7 +94,7 @@ def parser() -> argparse.ArgumentParser:
     submit = subs.add_parser("submit")
     submit.add_argument("agent")
     submit.add_argument("task_id")
-    submit.add_argument("--result", required=True)
+    submit.add_argument(JSON_OPTIONS["submit"], required=True)
 
     review = subs.add_parser("review")
     review.add_argument("agent")
@@ -131,7 +123,7 @@ def parser() -> argparse.ArgumentParser:
     supersede = subs.add_parser("supersede")
     supersede.add_argument("agent")
     supersede.add_argument("task_id")
-    supersede.add_argument("--spec", required=True)
+    supersede.add_argument(JSON_OPTIONS["supersede"], required=True)
     supersede.add_argument("--reason", required=True)
 
     decision = subs.add_parser("decision")
@@ -322,16 +314,16 @@ def run(argv: list[str] | None = None, *, authority_rpc: bool = False) -> int:
         if device not in config["devices"]:
             raise HubError("identity.device", tr("err.identity.unknown_device", device=device))
 
-        expanded_argv = contracts.expand_at_files(raw_argv, allow_files=not authority_rpc)
-        if expanded_argv != raw_argv:
-            args = command_parser.parse_args(expanded_argv)
+        json_option = JSON_OPTIONS.get(args.command)
+        if authority_rpc and json_option and getattr(args, json_option[2:]).startswith("@"):
+            raise HubError("input.invalid", tr("err.input.rpc_shape"))
 
         if not args.local and device != config["state_authority"]["host"] and config.get("remote", {}).get("enabled"):
             try:
                 return rpc.proxy_to_authority(
                     config,
                     device,
-                    expanded_argv,
+                    raw_argv,
                     session,
                     bool(args.text),
                     lang=lang,
@@ -364,6 +356,9 @@ def run(argv: list[str] | None = None, *, authority_rpc: bool = False) -> int:
             render.emit_success("doctor", data, options)
             return 0
 
+        if json_option and not authority_rpc:
+            field = json_option[2:]
+            setattr(args, field, contracts.resolve_json_file(getattr(args, field), json_option))
         state = Path(args.state or config["state_authority"]["database"])
         dry_run = args.command == "post" and bool(args.dry_run)
         conn = db.connect(state, read_only=dry_run)
@@ -379,7 +374,10 @@ def run(argv: list[str] | None = None, *, authority_rpc: bool = False) -> int:
                     )
             else:
                 migration = db.prepare_database(conn, state)
-            data = dispatch(conn, config, args, device, session)
+                if args.command in {"status", "context", "next", "show", "audit"}:
+                    conn.execute("BEGIN")
+            with conn:
+                data = dispatch(conn, config, args, device, session)
             if migration is not None:
                 data = data | {"migration": migration}
             render.emit_success(args.command, data, options)

@@ -179,6 +179,22 @@ class MigrationTests(HubFixture):
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"tasks", "checkpoints", "submissions"} <= tables)
 
+    def test_existing_v5_repairs_indexes_and_version_markers(self):
+        self.decide()
+        with contextlib.closing(sqlite3.connect(self.state)) as conn, conn:
+            conn.execute("DROP INDEX idx_tasks_assignee")
+            conn.execute("DELETE FROM metadata WHERE key='schema_version'")
+            conn.execute("UPDATE metadata SET value='2.5.1' WHERE key='agenthub_version'")
+
+        result = self.call("--device", "client_primary", "status", "admin_agent")
+        self.assertNotIn("migration", result)
+        with contextlib.closing(sqlite3.connect(self.state)) as conn:
+            metadata = dict(conn.execute("SELECT key,value FROM metadata"))
+            self.assertEqual(metadata["schema_version"], "5")
+            self.assertEqual(metadata["agenthub_version"], hub.VERSION)
+            indexes = {row[1] for row in conn.execute("PRAGMA index_list(tasks)")}
+            self.assertIn("idx_tasks_assignee", indexes)
+
     def test_non_agenthub_database_is_not_modified(self):
         with contextlib.closing(sqlite3.connect(self.state)) as conn, conn:
             conn.execute("CREATE TABLE unrelated(value TEXT)")

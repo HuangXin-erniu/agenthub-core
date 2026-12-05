@@ -160,12 +160,10 @@ def path_patterns_overlap(left: str, right: str) -> bool:
         return True
     left_glob = any(char in left for char in "*?[")
     right_glob = any(char in right for char in "*?[")
-    if not left_glob and not right_glob:
-        return False
-    if not left_glob and fnmatch.fnmatchcase(left, right):
-        return True
-    if not right_glob and fnmatch.fnmatchcase(right, left):
-        return True
+    if not left_glob:
+        return path_matches(left, right)
+    if not right_glob:
+        return path_matches(right, left)
     left_parts = glob_prefix_parts(left)
     right_parts = glob_prefix_parts(right)
     shared = min(len(left_parts), len(right_parts))

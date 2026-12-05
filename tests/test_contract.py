@@ -230,6 +230,17 @@ class ContractTests(HubFixture):
             self.post(self.packet("T-D", depends_on=["T-C"]))
         self.assertEqual(raised.exception.code, "dependency.unmet")
 
+    def test_literal_paths_only_overlap_globs_that_match_them(self):
+        self.decide()
+        self.post(self.packet("T-1", allowed_paths=["docs/index.md"], allow_path_overlap=False))
+        self.post(self.packet("T-2", allowed_paths=["docs/release-*.md"], allow_path_overlap=False))
+        self.post(self.packet("T-3", allowed_paths=["docs/guide.md"], allow_path_overlap=False))
+        result = self.call_error(
+            "--device", "client_primary", "post", "admin_agent", "--spec",
+            json.dumps(self.packet("T-4", allowed_paths=["docs/release-notes.md"], allow_path_overlap=False)),
+        )
+        self.assertEqual(result.code, "path.overlap")
+
     def test_path_overlap_is_rejected_and_can_be_acknowledged(self):
         self.decide()
         self.post(self.packet("T-1", allowed_paths=["src/**"], allow_path_overlap=False))

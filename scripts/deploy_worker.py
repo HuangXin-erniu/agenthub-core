@@ -91,8 +91,12 @@ def managed_target(root: Path, state: Path, destination: str) -> Path:
 
 
 def active_tasks(state: Path) -> tuple[list[dict[str, Any]] | None, str]:
-    if not state.exists():
+    try:
+        state.stat()
+    except FileNotFoundError:
         return [], ""
+    except OSError as exc:
+        return None, f"state query failed: {exc}"
     try:
         with contextlib.closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True, timeout=10)) as conn:
             conn.row_factory = sqlite3.Row
@@ -110,6 +114,12 @@ def check_idle(inflight: list[dict[str, Any]] | None, require_idle: bool, note: 
     if require_idle and inflight:
         summary = ", ".join(f"{item['task_id']}({item['status']})" for item in inflight)
         raise RuntimeError(f"authority has unfinished tasks: {summary}")
+
+
+def inspect_state(state: Path, request: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str]:
+    inflight, note = active_tasks(state)
+    check_idle(inflight, request["require_idle"], note)
+    return inflight, note
 
 
 def write_temp(target: Path, data: bytes | Path, *, mode: int | None = None) -> None:
@@ -241,6 +251,38 @@ def recover(root: Path, state: Path, meta: Path, journal: dict[str, Any]) -> Non
         save_json(meta / JOURNAL, journal)
 
 
+def load_journal(meta: Path) -> dict[str, Any]:
+    path = safe_path(meta, JOURNAL)
+    try:
+        journal = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"previous": None, "pending": None}
+    if not isinstance(journal, dict):
+        raise ValueError("invalid authority deployment journal")
+    for key in ("previous", "pending"):
+        if key not in journal or (
+            journal[key] is not None
+            and (not isinstance(journal[key], str) or not re.fullmatch(r"[0-9a-f]{32}", journal[key]))
+        ):
+            raise ValueError("invalid authority deployment journal")
+    return journal
+
+
+def verify(root: Path, state: Path, meta: Path, request: dict[str, Any]) -> dict[str, Any]:
+    meta.mkdir(exist_ok=True)
+    with deployment_lock(safe_path(meta, LOCK)):
+        if load_journal(meta)["pending"]:
+            raise RuntimeError("interrupted deployment needs recovery; run deploy or --rollback before --verify")
+        inflight, note = inspect_state(state, request)
+        files = []
+        for entry in request["entries"]:
+            target = managed_target(root, state, entry["destination"])
+            actual = sha256(target) if target.is_file() else None
+            expected = entry["sha256"]
+            files.append({"path": str(target), "expected": expected, "actual": actual, "match": expected == actual})
+        return {"files": files, "active_tasks": inflight, "state_note": note}
+
+
 def activate(root: Path, state: Path, meta: Path, request: dict[str, Any]) -> dict[str, Any]:
     operation = request["operation"]
     identifier = request["generation"]
@@ -248,12 +290,9 @@ def activate(root: Path, state: Path, meta: Path, request: dict[str, Any]) -> di
     previous = generation_path(meta, identifier)
     journal_path = safe_path(meta, JOURNAL)
     with deployment_lock(safe_path(meta, LOCK)):
-        journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {
-            "previous": None, "pending": None,
-        }
+        journal = load_journal(meta)
         recover(root, state, meta, journal)
-        inflight, note = active_tasks(state)
-        check_idle(inflight, request["require_idle"], note)
+        inflight, note = inspect_state(state, request)
         entries = request["entries"]
         former_generation = journal["previous"]
         launcher = request["launcher"]
@@ -310,16 +349,11 @@ def execute(request: dict[str, Any]) -> dict[str, Any]:
     for entry in entries:
         managed_target(root, state, entry["destination"])
     operation = request["operation"]
-    if operation in {"verify", "preview"}:
-        inflight, note = active_tasks(state)
-        files = []
-        if operation == "verify":
-            for entry in entries:
-                target = managed_target(root, state, entry["destination"])
-                actual = sha256(target) if target.is_file() else None
-                expected = entry["sha256"]
-                files.append({"path": str(target), "expected": expected, "actual": actual, "match": expected == actual})
-        return {"files": files, "active_tasks": inflight, "state_note": note}
+    if operation == "verify":
+        return verify(root, state, meta, request)
+    if operation == "preview":
+        inflight, note = inspect_state(state, request)
+        return {"files": [], "active_tasks": inflight, "state_note": note}
     if operation == "prepare":
         identifier = request["generation"]
         generation_path(meta, identifier)

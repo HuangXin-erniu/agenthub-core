@@ -247,7 +247,7 @@ class SessionTests(HubFixture):
                 raise hub.HubError("git.error", "simulated cleanup failure")
             return real_git(config, *args, **kwargs)
 
-        with mock.patch.object(hub, "git", side_effect=failing_cleanup):
+        with mock.patch("agenthub.git_ops.git", side_effect=failing_cleanup):
             result = self.call("--device", "client_primary", "close", "admin_agent", "T-1",
                                "--merge-commit", merged, "--target-branch", "main", "--note", "integrated")
         self.assertEqual(result["warnings"][0]["code"], "cleanup.pending")
