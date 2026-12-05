@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.5.2 — 2026-12-05
+
+### Fixed
+
+- Read task queries from a single SQLite snapshot. A fully prepared authority database can serve these queries while another connection holds the write lock.
+- Compare literal paths against glob patterns using the same matcher as submission validation. Keep conservative overlap checks between two glob patterns.
+- Forward the same option forms accepted by the local CLI over SSH. Read only the final JSON option's `@file` on the calling device.
+- Serialize deployment verification with activation and rollback. Verification reports interrupted activation even when every deployed file hash matches. Apply `--require-idle` consistently to previews, verification, deployment and rollback.
+
+### Changed
+
+- Share ready-task selection across `next`, `context` and automatic `claim`. Build summary task packets without loading history or probing worktrees for fields absent from that view.
+
+### Upgrade notes
+
+Configuration Schema 1 and SQLite Schema 5 remain compatible. Upgrade the authority before its clients. The authority accepts legacy RPC payloads. If verification reports an interrupted deployment, run deployment or rollback to recover it before verifying again.
+
 ## 2.5.1 — 2026-12-02
 
 ### Fixed

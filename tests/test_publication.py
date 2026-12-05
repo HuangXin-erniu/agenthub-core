@@ -174,6 +174,7 @@ class PublicationTests(unittest.TestCase):
             "src/agenthub/schemas/task-contract.v2.schema.json",
             "docs/QUICKSTART.md",
             "docs/SPEC.md",
+            "src/agenthub/arguments.py",
             "tests/support.py",
             "tests/test_cli.py",
             "tests/test_migration.py",
@@ -244,7 +245,7 @@ class WheelTests(HubFixture):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout
 
-        for previous_version in ("2.4.6", "2.5.0"):
+        for previous_version in ("2.4.6", "2.5.0", "2.5.1"):
             with self.subTest(previous=previous_version):
                 previous_source = self.root / f"source-{previous_version}"
                 archive_data = release.git(ROOT, "archive", "--format=zip", f"v{previous_version}")

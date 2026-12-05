@@ -96,6 +96,9 @@ is available on `status`, `context` and `show` to trim heavy nested fields for c
 context budgets. `--json` is accepted as a hidden no-op for older scripts. `--local` and
 `rpc` are internal/trusted interfaces and are not part of the public command table.
 
+The last occurrence of `--spec`, `--progress` or `--result` sets the input. An `@file` for
+one of these options is read on the calling device.
+
 ### 4.1 Public commands
 
 | Command | Purpose |
@@ -220,6 +223,9 @@ Unknown top-level fields are rejected. Removed 2.4.3 fields (`scope`, `constrain
 `validation`, `deliverables`, `evidence_requirements`, `blocked_protocol`,
 `context_budget`) are preserved only on migrated contracts under `contract.legacy`.
 
+Overlap checks match literal paths against allowed patterns using the same path
+matcher as submission. Two glob patterns are compared conservatively by static prefix.
+
 Minimal example:
 
 ```json
@@ -295,6 +301,10 @@ Configuration schema is `1`. The canonical keys are:
 New databases are initialized atomically. An empty, identifiable Schema 5 initialization
 remnant can be completed; unrecognized or populated partial databases require operator recovery.
 
+`status`, `context`, `next`, `show` and `audit` read SQLite fields from a single snapshot.
+Opening an up-to-date WAL database with all required indexes needs only a read transaction.
+First initialization, version metadata updates and missing index repair still use a write transaction.
+
 `tasks` is 26 columns:
 
 ```text
@@ -364,8 +374,13 @@ supported rollback path.
   being replaced, and self-checks the installed runtime and configuration before publishing
   the rollback generation. A later deployment or rollback recovers an interrupted activation.
   Legacy rollback directories require a complete mapping to the registered destinations.
-- Deployment and rollback protect SQLite state and its companion files. Maintain SQLite
-  separately. `--require-idle` requires a successful state check.
+- `--verify` takes the authority deployment lock and checks the journal before comparing files.
+  If activation is pending, run deployment or rollback to recover it before verifying again.
+  Verification may create the lock file on an authority that has yet to be deployed.
+- Deployment tools protect SQLite state and its companion files. With `--require-idle`,
+  preview, verification, deployment and rollback require an empty result from the
+  read-only check for unfinished tasks. A missing database is treated as empty for
+  first deployment. The check describes state at the time it runs.
 
 ## 10. Version and documentation policy
 

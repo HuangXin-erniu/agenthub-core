@@ -82,15 +82,21 @@ def _detect_schema(conn: sqlite3.Connection) -> int | None:
     raise HubError("state.migration", tr("err.migration.unknown_table"))
 
 
+_INDEXES = {
+    "idx_tasks_status_priority": "tasks(status, priority, created_at)",
+    "idx_tasks_assignee": "tasks(assignee, status)",
+    "idx_tasks_decision": "tasks(decision_key)",
+    "idx_tasks_chain": "tasks(chain_id)",
+    "idx_events_entity": "events(entity_id, event_id)",
+    "idx_checkpoints_task": "checkpoints(task_id, checkpoint_id)",
+    "idx_submissions_task": "submissions(task_id, submission_id)",
+    "idx_decision_revisions_key": "decision_revisions(decision_key, revision_id)",
+}
+
+
 def create_indexes(conn: sqlite3.Connection) -> None:
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_priority ON tasks(status, priority, created_at)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee, status)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_decision ON tasks(decision_key)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_chain ON tasks(chain_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_entity ON events(entity_id, event_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_checkpoints_task ON checkpoints(task_id, checkpoint_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_submissions_task ON submissions(task_id, submission_id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_decision_revisions_key ON decision_revisions(decision_key, revision_id)")
+    for name, definition in _INDEXES.items():
+        conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {definition}")
 
 
 _SCHEMA = """
@@ -446,7 +452,23 @@ def migrate_v4_to_v5(conn: sqlite3.Connection, path: Path) -> dict[str, Any] | N
         conn.execute("PRAGMA foreign_keys=ON")
 
 
+def _database_is_ready(conn: sqlite3.Connection) -> bool:
+    if _state_layout(conn) != SCHEMA_VERSION or read_schema_version(conn) != SCHEMA_VERSION:
+        return False
+    runtime = conn.execute("SELECT value FROM metadata WHERE key='agenthub_version'").fetchone()
+    if runtime is None or runtime[0] != VERSION:
+        return False
+    indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    return _INDEXES.keys() <= indexes and conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
 def prepare_database(conn: sqlite3.Connection, path: Path) -> dict[str, Any] | None:
+    with conn:
+        conn.execute("BEGIN")
+        if _database_is_ready(conn):
+            return None
+
+    # A different process may have initialized or migrated the database in the meantime.
     conn.execute("BEGIN IMMEDIATE")
     try:
         version = _state_layout(conn)
