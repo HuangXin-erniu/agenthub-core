@@ -128,3 +128,63 @@ The close response should report `data.status: "closed"` and `data.patch_verifie
 For real projects, use the [registration guide](PROJECT_REGISTRATION.md) to configure identities, paths, and authorities. See the [Core specification](SPEC.md) for lifecycle rules and other integration strategies.
 
 为实际项目配置身份、路径和权威端时，请参考[项目注册指南](PROJECT_REGISTRATION.md)。生命周期规则和其他集成策略见[核心规范](SPEC.md)。
+
+## 5. Task chain walkthrough · 任务链演练
+
+Continue in the same demo project. Save the following as `chain.json`. In a project with naming rules, give each step a valid task ID and lineage label.
+
+沿用同一个示例项目，将下面的内容保存为 `chain.json`。配置了命名规则的项目需要为每一步提供符合规则的任务 ID 和血缘标识。
+
+```json
+{
+  "id": "DEMO-CHAIN",
+  "title": "Document and verify the demo",
+  "decision_key": "D-1",
+  "target_branch": "main",
+  "steps": [
+    {
+      "id": "DEMO-2",
+      "title": "Write an overview",
+      "objective": "Describe the demo",
+      "assignee": "executor",
+      "instructions": ["Write a one-line description into OVERVIEW.md"],
+      "acceptance": ["OVERVIEW.md identifies the demo"],
+      "allowed_paths": ["OVERVIEW.md"]
+    },
+    {
+      "id": "DEMO-3",
+      "title": "Verify the overview",
+      "objective": "Document the verification",
+      "assignee": "executor",
+      "instructions": ["Check OVERVIEW.md and record the result in CHECKLIST.md"],
+      "acceptance": ["CHECKLIST.md records the overview check"],
+      "allowed_paths": ["CHECKLIST.md"]
+    }
+  ]
+}
+```
+
+```sh
+agenthub --config ./demo-registration/project.json --device local chain post decider --spec "@chain.json" --dry-run
+agenthub --config ./demo-registration/project.json --device local chain post decider --spec "@chain.json"
+agenthub --config ./demo-registration/project.json --device local --session demo-window claim executor DEMO-2
+```
+
+Write and commit `OVERVIEW.md` in the reported worktree. Follow step 3 to submit the commit with its test evidence. The response will name `DEMO-3` in `data.chain.next_task_id`. Claim it, verify that its worktree contains `OVERVIEW.md`, and commit and submit the new `CHECKLIST.md`. Another registered executor can claim an assigned step from its own session. Use `next --available --wait 60` to wait for ready work.
+
+在返回的工作树里编写并提交 `OVERVIEW.md`，然后按第 3 节的方式提交 commit 和测试证据。响应中的 `data.chain.next_task_id` 会给出 `DEMO-3`。认领后确认新工作树里已有 `OVERVIEW.md`，再编写并提交 `CHECKLIST.md`。如果下一步分配给另一位执行者，对方可以用自己的会话认领。等待就绪任务时使用 `next --available --wait 60`。
+
+```sh
+agenthub --config ./demo-registration/project.json --device local --session demo-window claim executor DEMO-3
+agenthub --config ./demo-registration/project.json --device local chain show decider DEMO-CHAIN
+```
+
+After both submissions, copy the numeric `data.chain.tail_submission_id` from `chain show` in place of `TAIL_ID`. Approve the chain, integrate the approved branch, and verify it with `chain close`.
+
+两个步骤都提交后，从 `chain show` 的 `data.chain.tail_submission_id` 复制数字，替换命令中的 `TAIL_ID`。复核通过后，合并已批准的分支，再用 `chain close` 验证集成并统一关单。
+
+```sh
+agenthub --config ./demo-registration/project.json --device local chain review decider DEMO-CHAIN --action approve --submission-id TAIL_ID --note "Overview and checklist verified"
+git -C demo-repo merge --ff-only agenthub/DEMO-3
+agenthub --config ./demo-registration/project.json --device local chain close decider DEMO-CHAIN --note "Integrated both steps"
+```

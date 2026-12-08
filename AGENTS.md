@@ -46,9 +46,15 @@ never `checkpoint`, `submit`, `handoff` or `release` another session's task. Ses
 do not isolate external shared state such as datasets; the project owns that
 convention.
 
-State schema 4 migrates to schema 5 on first open and writes a `v4` backup. Schema 5
-is not readable by 2.4.3; restore the backup to downgrade. Messaging transports are
-disabled; legacy transport code is not part of this repository.
+Use `chain post` for ordered work. When a step's `submit` assigns you the next step,
+claim it in the current session. Other windows can use `next --available --wait 60`.
+To transfer a live task to a new window, checkpoint and set `handoff --to-session`
+along with `--to-device`. Use `chain_review_queue` and `chain show` for final review,
+then `chain close` after Git integration.
+
+State schema 5 migrates to schema 6 on first open and writes a `v5` backup. Schema 4
+goes through the schema 5 migration and also writes a `v4` backup. To downgrade,
+restore the backup matching the older runtime. Messaging transports are disabled.
 
 Do not load full history or infer work from old chat. Ask the user before unclear,
 destructive, credential, network, merge/push or external-service actions.

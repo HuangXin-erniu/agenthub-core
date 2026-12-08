@@ -1,4 +1,4 @@
-"""SQLite Schema 5 persistence, v4->v5 migration, and append-only event audit helpers."""
+"""SQLite persistence, schema migrations, and append-only event audit helpers."""
 from __future__ import annotations
 
 import datetime as dt
@@ -76,6 +76,8 @@ def _detect_schema(conn: sqlite3.Connection) -> int | None:
         return None
     columns = _columns(conn, "tasks")
     if "contract_json" in columns:
+        if _table_exists(conn, "task_chains") or _table_exists(conn, "task_chain_steps"):
+            return 6
         return 5
     if "instructions_json" in columns:
         return 4
@@ -180,6 +182,24 @@ CREATE TABLE IF NOT EXISTS submissions (
     created_at TEXT NOT NULL,
     FOREIGN KEY(task_id) REFERENCES tasks(task_id)
 );
+CREATE TABLE IF NOT EXISTS task_chains (
+    chain_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    decision_key TEXT NOT NULL REFERENCES decisions(decision_key),
+    base_commit TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_chain_steps (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
+    chain_id TEXT NOT NULL REFERENCES task_chains(chain_id),
+    position INTEGER NOT NULL,
+    submission_id INTEGER REFERENCES submissions(submission_id),
+    UNIQUE(chain_id, position)
+);
 """
 _SCHEMA_STATEMENTS = [statement.strip() for statement in _SCHEMA.split(";") if statement.strip()]
 _SCHEMA_TABLES = {
@@ -187,9 +207,14 @@ _SCHEMA_TABLES = {
     for statement in _SCHEMA_STATEMENTS
 }
 _SCHEMA_COLUMNS = {
-    name: {line.split()[0] for line in sql.splitlines()[1:-1] if not line.lstrip().startswith("FOREIGN KEY")}
+    name: {
+        line.split()[0] for line in sql.splitlines()[1:-1]
+        if not line.lstrip().startswith(("FOREIGN KEY", "UNIQUE("))
+    }
     for name, sql in _SCHEMA_TABLES.items()
 }
+_CHAIN_TABLES = ("task_chains", "task_chain_steps")
+_SCHEMA_V5_TABLES = [name for name in _SCHEMA_TABLES if name not in _CHAIN_TABLES]
 
 
 def create_schema(conn: sqlite3.Connection) -> None:
@@ -221,18 +246,18 @@ def _state_layout(conn: sqlite3.Connection) -> int | None:
     if "metadata" in tables and set(_columns(conn, "metadata")) != {"key", "value"}:
         raise HubError("state.migration", tr("err.migration.unknown_table"))
     version = read_schema_version(conn)
-    if version not in (None, 4, SCHEMA_VERSION):
+    if version not in (None, 4, 5, SCHEMA_VERSION):
         raise HubError("state.migration", tr("err.migration.unsupported_newer", version=version, supported=SCHEMA_VERSION))
-    complete = _SCHEMA_TABLES.keys() <= tables.keys() and all(
-        columns <= set(_columns(conn, name))
-        for name, columns in _SCHEMA_COLUMNS.items() if name != "tasks" or actual == SCHEMA_VERSION
+    expected = list(_SCHEMA_TABLES) if actual == SCHEMA_VERSION else _SCHEMA_V5_TABLES
+    complete = set(expected) <= tables.keys() and all(
+        _SCHEMA_COLUMNS[name] <= _columns(conn, name)
+        for name in expected if name != "tasks" or actual != 4
     )
     if actual == 4 and version in (None, 4) and complete:
         return 4
-    if actual == SCHEMA_VERSION and version in (None, SCHEMA_VERSION):
+    if actual in (5, SCHEMA_VERSION) and version in (None, actual):
         if complete:
-            return SCHEMA_VERSION
-        expected = list(_SCHEMA_TABLES)
+            return actual
         if list(tables) == expected[:len(tables)] and all(
             _normalized_sql(sql) == _normalized_sql(_SCHEMA_TABLES[name])
             for name, sql in tables.items()
@@ -244,7 +269,7 @@ def _state_layout(conn: sqlite3.Connection) -> int | None:
         ) and all(
             row[0] in {"schema_version", "agenthub_version"} for row in conn.execute("SELECT key FROM metadata")
         ):
-            # contract_json in the exact tasks DDL identifies the interrupted v5 initialization.
+            # Recognize an empty prefix of the runtime's own schema definitions.
             return None
     raise HubError("state.migration", tr("err.migration.unknown_table"))
 
@@ -253,18 +278,18 @@ def _normalized_sql(sql: str) -> str:
     return re.sub(r"\s+", " ", sql.strip()).casefold()
 
 
-def _backup_path(path: Path) -> Path:
+def _backup_path(path: Path, schema: int) -> Path:
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    candidate = path.with_name(f"{path.name}.v4-{stamp}.bak")
+    candidate = path.with_name(f"{path.name}.v{schema}-{stamp}.bak")
     counter = 1
     while candidate.exists():
-        candidate = path.with_name(f"{path.name}.v4-{stamp}-{counter}.bak")
+        candidate = path.with_name(f"{path.name}.v{schema}-{stamp}-{counter}.bak")
         counter += 1
     return candidate
 
 
-def backup_database(path: Path) -> Path:
-    target = _backup_path(path)
+def backup_database(path: Path, schema: int = 4) -> Path:
+    target = _backup_path(path, schema)
     with tempfile.TemporaryDirectory(prefix=".agenthub-backup-", dir=path.parent) as temp:
         staged = Path(temp) / target.name
         source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
@@ -346,13 +371,13 @@ def migrate_v4_to_v5(conn: sqlite3.Connection, path: Path) -> dict[str, Any] | N
     try:
         conn.execute("BEGIN IMMEDIATE")
         version = _state_layout(conn)
-        if version == SCHEMA_VERSION:
+        if version in (5, SCHEMA_VERSION):
             conn.rollback()
             return None
         if version != 4:
             raise HubError(
                 "state.migration",
-                tr("err.migration.cannot_migrate", version=version, supported=SCHEMA_VERSION),
+                tr("err.migration.cannot_migrate", version=version, supported=5),
             )
         backup = backup_database(path)
         rows = conn.execute("SELECT * FROM tasks").fetchall()
@@ -441,15 +466,31 @@ def migrate_v4_to_v5(conn: sqlite3.Connection, path: Path) -> dict[str, Any] | N
         violations = conn.execute("PRAGMA foreign_key_check").fetchall()
         if violations:
             raise HubError("state.migration", tr("err.migration.fk_failed", count=len(violations)))
-        conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
-        conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('agenthub_version',?)", (VERSION,))
+        conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_version','5')")
+        _stamp_runtime(conn)
         conn.commit()
-        return {"from": 4, "to": SCHEMA_VERSION, "backup": str(backup), "tasks": len(rows)}
+        return {"from": 4, "to": 5, "backup": str(backup), "tasks": len(rows)}
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.execute("PRAGMA foreign_keys=ON")
+
+
+def migrate_v5_to_v6(conn: sqlite3.Connection, path: Path) -> dict[str, Any] | None:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        version = _state_layout(conn)
+        if version == SCHEMA_VERSION:
+            return None
+        if version != 5:
+            raise HubError(
+                "state.migration",
+                tr("err.migration.cannot_migrate", version=version, supported=SCHEMA_VERSION),
+            )
+        backup = backup_database(path, schema=5)
+        create_schema(conn)
+    return {"from": 5, "to": SCHEMA_VERSION, "backup": str(backup)}
 
 
 def _database_is_ready(conn: sqlite3.Connection) -> bool:
@@ -483,6 +524,14 @@ def prepare_database(conn: sqlite3.Connection, path: Path) -> dict[str, Any] | N
         conn.rollback()
         raise
     migration = migrate_v4_to_v5(conn, path) if version == 4 else None
+    if version in (4, 5):
+        upgraded = migrate_v5_to_v6(conn, path)
+        if migration is None:
+            migration = upgraded
+        else:
+            migration["to"] = SCHEMA_VERSION
+            if upgraded is not None:
+                migration["schema5_backup"] = upgraded["backup"]
     if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
         try:
             conn.execute("PRAGMA journal_mode=WAL").fetchone()
@@ -512,6 +561,12 @@ def load_task(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
     if not row:
         raise HubError("task.not_found", tr("err.task.not_found", task_id=task_id))
     return cast(sqlite3.Row, row)
+
+
+def chain_step(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
+    return cast(sqlite3.Row | None, conn.execute(
+        "SELECT * FROM task_chain_steps WHERE task_id=?", (task_id,)
+    ).fetchone())
 
 
 def clear_claim(conn: sqlite3.Connection, task_id: str, status: str, stamp: str, **extra: Any) -> None:

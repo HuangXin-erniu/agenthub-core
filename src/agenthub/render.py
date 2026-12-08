@@ -35,6 +35,14 @@ def _task_text(task: dict[str, Any] | None, lang: str | None = None) -> str:
         lines.append(f"  device: {task['active_device']} session={task.get('claim_session') or '-'}")
     if task.get("worktree_path"):
         lines.append(f"  worktree: {task['worktree_path']}")
+    chain = task.get("chain")
+    if isinstance(chain, dict):
+        lines.append("  " + tr("text.chain_step", lang, chain_id=chain["id"], position=chain["position"]))
+        previous = chain.get("previous")
+        if previous:
+            lines.append("  " + tr("text.chain_previous", lang, task_id=previous["task_id"], commit=previous["commit"]))
+            if previous.get("summary"):
+                lines.append(f"  {previous['summary']}")
     checkpoint = task.get("checkpoint")
     if isinstance(checkpoint, dict):
         lines.append(f"  checkpoint: {checkpoint['summary']}")
@@ -76,6 +84,10 @@ def render_text(command: str, data: dict[str, Any], *, lang: str | None = None) 
             for item in queue:
                 mark = " self_review" if item.get("self_review") else ""
                 lines.append(f"- [{item['status']}] {item['id']} {item['title']}{mark}")
+        if data.get("chain_review_queue"):
+            lines.append(tr("text.chain_review_queue", lang))
+            for item in data["chain_review_queue"]:
+                lines.append(f"- {item['id']} {item['title']} (#{item['tail_submission_id']})")
         if data.get("decisions"):
             lines.append("decisions:")
             for item in data["decisions"]:
@@ -89,6 +101,8 @@ def render_text(command: str, data: dict[str, Any], *, lang: str | None = None) 
             )
         if data.get("excluded"):
             lines.append("excluded: " + ", ".join(item["task_id"] for item in data["excluded"]))
+        if data.get("blocked_reason"):
+            lines.append(str(data["blocked_reason"]))
         return "\n".join(lines)
     if command == "show":
         lines = [_task_text(data["task"], lang)]
@@ -117,7 +131,39 @@ def render_text(command: str, data: dict[str, Any], *, lang: str | None = None) 
             f"expires_at={lease.get('expires_at') or '-'} expired={lease.get('expired')}"
         )
     if command == "submit":
-        return f"{tr('text.submitted', lang)} {data['task_id']} -> {data['status']} submission={data['submission_id']}"
+        lines = [f"{tr('text.submitted', lang)} {data['task_id']} -> {data['status']} submission={data['submission_id']}"]
+        continuation = data.get("chain")
+        if continuation:
+            if continuation["next_task_id"]:
+                lines.append(tr("text.chain_next", lang, task_id=continuation["next_task_id"], agent=continuation["next_assignee"]))
+            else:
+                lines.append(tr("text.chain_wait", lang, chain_id=continuation["id"], status=continuation["status"]))
+        return "\n".join(lines)
+    if command == "chain":
+        if "steps" in data and "dry_run" in data:
+            action = tr("text.preview_ok", lang) if data["dry_run"] else tr("text.posted", lang)
+            lines = [f"{action} {data['id']} | " + " -> ".join(data["steps"])]
+        elif isinstance(data.get("chain"), dict):
+            chain_data = data["chain"]
+            lines = [
+                f"[{chain_data['status']}] {chain_data['id']} {chain_data['title']}",
+                f"{chain_data['base_commit']}..{chain_data['head']} submission={chain_data['tail_submission_id'] or '-'}",
+            ]
+            for step in chain_data["steps"]:
+                lines.append(f"- [{step['status']}] {step['id']} {step['title']} ({step['assignee']})")
+                result = step.get("result") or {}
+                if result.get("summary"):
+                    lines.append(f"  {result['summary']}")
+                if result.get("evidence"):
+                    lines.append("  " + tr("text.chain_evidence", lang) + " " + " | ".join(result["evidence"]))
+                if result.get("tests"):
+                    lines.append("  " + tr("text.chain_tests", lang) + " " + " | ".join(result["tests"]))
+        else:
+            lines = [tr("text.chain_wait", lang, chain_id=data["id"], status=data["status"])]
+            if data.get("next_task_id"):
+                lines.append(tr("text.chain_next", lang, task_id=data["next_task_id"], agent=data["next_assignee"]))
+        lines.extend(f"warning: {item['message']}" for item in data.get("warnings", []))
+        return "\n".join(lines)
     if command == "review":
         return f"{tr('text.reviewed', lang)} {data['task_id']} -> {data['status']}"
     if command == "close":

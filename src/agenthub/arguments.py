@@ -12,6 +12,8 @@ JSON_OPTIONS = {
     "supersede": "--spec",
     "checkpoint": "--progress",
     "submit": "--result",
+    "chain post": "--spec",
+    "chain review": "--fix",
 }
 
 

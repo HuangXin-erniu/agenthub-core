@@ -6,13 +6,22 @@ import os
 import platform
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
+from . import chains, contracts, db, lifecycle, queries, render, rpc, tooling
 from . import config as config_mod
-from . import contracts, db, lifecycle, queries, render, rpc, tooling
 from .arguments import JSON_OPTIONS, add_global_options
-from .constants import MERGE_STRATEGIES, PUBLIC_COMMANDS, SCHEMA_VERSION, SUPPORTED_LANGS, VERSION, VIEW_MODES
+from .constants import (
+    MAX_WAIT_SECONDS,
+    MERGE_STRATEGIES,
+    PUBLIC_COMMANDS,
+    SCHEMA_VERSION,
+    SUPPORTED_LANGS,
+    VERSION,
+    VIEW_MODES,
+)
 from .errors import HubError
 from .i18n import reset_lang, resolve_lang, set_lang, tr
 
@@ -51,6 +60,7 @@ def parser() -> argparse.ArgumentParser:
     next_task = subs.add_parser("next")
     next_task.add_argument("agent")
     next_task.add_argument("--available", action="store_true")
+    next_task.add_argument("--wait", type=int, metavar="SECONDS")
 
     show = subs.add_parser("show")
     show.add_argument("agent")
@@ -78,6 +88,7 @@ def parser() -> argparse.ArgumentParser:
     handoff.add_argument("agent")
     handoff.add_argument("task_id")
     handoff.add_argument("--to-device", required=True)
+    handoff.add_argument("--to-session")
     handoff.add_argument("--note", required=True)
 
     checkpoint = subs.add_parser("checkpoint")
@@ -115,6 +126,33 @@ def parser() -> argparse.ArgumentParser:
     cancel.add_argument("agent")
     cancel.add_argument("task_id")
     cancel.add_argument("--reason", required=True)
+
+    chain = subs.add_parser("chain")
+    chain_subs = chain.add_subparsers(dest="chain_action", required=True)
+    chain_post = chain_subs.add_parser("post")
+    chain_post.add_argument("agent")
+    chain_post.add_argument(JSON_OPTIONS["chain post"], required=True)
+    chain_post.add_argument("--dry-run", action="store_true")
+    chain_show = chain_subs.add_parser("show")
+    chain_show.add_argument("agent")
+    chain_show.add_argument("chain_id")
+    chain_review = chain_subs.add_parser("review")
+    chain_review.add_argument("agent")
+    chain_review.add_argument("chain_id")
+    chain_review.add_argument("--action", choices=["approve", "rework"], required=True)
+    chain_review.add_argument("--submission-id", type=int, required=True)
+    chain_review.add_argument("--note", required=True)
+    chain_review.add_argument(JSON_OPTIONS["chain review"])
+    chain_close = chain_subs.add_parser("close")
+    chain_close.add_argument("agent")
+    chain_close.add_argument("chain_id")
+    chain_close.add_argument("--merge-commit")
+    chain_close.add_argument("--merge-strategy", choices=list(MERGE_STRATEGIES), default="ancestor")
+    chain_close.add_argument("--note", required=True)
+    chain_cancel = chain_subs.add_parser("cancel")
+    chain_cancel.add_argument("agent")
+    chain_cancel.add_argument("chain_id")
+    chain_cancel.add_argument("--reason", required=True)
 
     prune = subs.add_parser("prune")
     prune.add_argument("agent")
@@ -175,6 +213,20 @@ def parser() -> argparse.ArgumentParser:
     return value
 
 
+def _wait_for_next(
+    conn: sqlite3.Connection, config: dict[str, Any], agent: str, device: str, session: str | None, seconds: int,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + seconds
+    while True:
+        with conn:
+            conn.execute("BEGIN")
+            result = queries.do_next(conn, config, agent, device, session, available=True)
+        remaining = deadline - time.monotonic()
+        if result["task"] is not None or result.get("session_required") or remaining <= 0:
+            return result
+        time.sleep(min(1, remaining))
+
+
 def dispatch(
     conn: sqlite3.Connection,
     config: dict[str, Any],
@@ -189,6 +241,8 @@ def dispatch(
     if args.command == "context":
         return queries.do_context(conn, config, args.agent, device, session, args.view)
     if args.command == "next":
+        if args.wait is not None:
+            return _wait_for_next(conn, config, args.agent, device, session, args.wait)
         return queries.do_next(conn, config, args.agent, device, session, args.available)
     if args.command == "show":
         return queries.do_show(conn, config, args.agent, device, args.task_id, session, args.submissions, args.view)
@@ -199,7 +253,9 @@ def dispatch(
     if args.command == "release":
         return lifecycle.do_release(conn, config, args.agent, device, args.task_id, args.reason, session, args.if_expired)
     if args.command == "handoff":
-        return lifecycle.do_handoff(conn, config, args.agent, device, args.task_id, args.to_device, args.note, session)
+        return lifecycle.do_handoff(
+            conn, config, args.agent, device, args.task_id, args.to_device, args.note, session, args.to_session,
+        )
     if args.command == "checkpoint":
         return lifecycle.do_checkpoint(conn, config, args.agent, device, args.task_id, args.progress, session)
     if args.command == "heartbeat":
@@ -215,6 +271,20 @@ def dispatch(
         )
     if args.command == "cancel":
         return lifecycle.do_cancel(conn, config, args.agent, device, args.task_id, args.reason)
+    if args.command == "chain":
+        if args.chain_action == "post":
+            return chains.do_post(conn, config, args.agent, device, args.spec, dry_run=args.dry_run)
+        if args.chain_action == "show":
+            return chains.do_show(conn, config, args.agent, device, args.chain_id)
+        if args.chain_action == "review":
+            return chains.do_review(
+                conn, config, args.agent, device, args.chain_id, args.action, args.submission_id, args.note, args.fix,
+            )
+        if args.chain_action == "close":
+            return chains.do_close(
+                conn, config, args.agent, device, args.chain_id, args.merge_commit, args.merge_strategy, args.note,
+            )
+        return chains.do_cancel(conn, config, args.agent, device, args.chain_id, args.reason)
     if args.command == "prune":
         return lifecycle.do_prune(conn, config, args.agent, device, args.apply)
     if args.command == "supersede":
@@ -314,8 +384,13 @@ def run(argv: list[str] | None = None, *, authority_rpc: bool = False) -> int:
         if device not in config["devices"]:
             raise HubError("identity.device", tr("err.identity.unknown_device", device=device))
 
-        json_option = JSON_OPTIONS.get(args.command)
-        if authority_rpc and json_option and getattr(args, json_option[2:]).startswith("@"):
+        if args.command == "next" and args.wait is not None:
+            if not args.available or not 1 <= args.wait <= MAX_WAIT_SECONDS:
+                raise HubError("input.invalid", tr("err.input.next_wait", maximum=MAX_WAIT_SECONDS))
+        command_key = f"chain {args.chain_action}" if args.command == "chain" else args.command
+        json_option = JSON_OPTIONS.get(command_key)
+        json_value = getattr(args, json_option[2:]) if json_option else None
+        if authority_rpc and json_value is not None and json_value.startswith("@"):
             raise HubError("input.invalid", tr("err.input.rpc_shape"))
 
         if not args.local and device != config["state_authority"]["host"] and config.get("remote", {}).get("enabled"):
@@ -356,11 +431,11 @@ def run(argv: list[str] | None = None, *, authority_rpc: bool = False) -> int:
             render.emit_success("doctor", data, options)
             return 0
 
-        if json_option and not authority_rpc:
+        if json_option and json_value is not None and not authority_rpc:
             field = json_option[2:]
-            setattr(args, field, contracts.resolve_json_file(getattr(args, field), json_option))
+            setattr(args, field, contracts.resolve_json_file(json_value, json_option))
         state = Path(args.state or config["state_authority"]["database"])
-        dry_run = args.command == "post" and bool(args.dry_run)
+        dry_run = command_key in {"post", "chain post"} and bool(args.dry_run)
         conn = db.connect(state, read_only=dry_run)
         try:
             migration = None
@@ -374,7 +449,10 @@ def run(argv: list[str] | None = None, *, authority_rpc: bool = False) -> int:
                     )
             else:
                 migration = db.prepare_database(conn, state)
-                if args.command in {"status", "context", "next", "show", "audit"}:
+                reads_once = command_key in {"status", "context", "show", "audit", "chain show"} or (
+                    args.command == "next" and args.wait is None
+                )
+                if reads_once:
                     conn.execute("BEGIN")
             with conn:
                 data = dispatch(conn, config, args, device, session)

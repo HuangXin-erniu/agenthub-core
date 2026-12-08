@@ -105,14 +105,15 @@ def expand_at_files(argv: list[str], *, allow_files: bool = True) -> list[str]:
 
 
 def expand_command_files(argv: list[str], *, allow_files: bool = True) -> list[str]:
-    option = JSON_OPTIONS.get(argv[0])
+    command_length = 2 if argv[0] == "chain" else 1
+    option = JSON_OPTIONS.get(" ".join(argv[:command_length]))
     if option is None:
         return argv
     # The CLI has already validated abbreviations and option values. Like argparse,
     # take the last occurrence of the option before the positional delimiter.
     spans: list[tuple[int, int]] = []
     raw = ""
-    for index, argument in enumerate(argv[1:], start=1):
+    for index, argument in enumerate(argv[command_length:], start=command_length):
         if argument == "--":
             break
         flag, equals, value = argument.partition("=")
@@ -381,10 +382,22 @@ def dependency_state(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, An
     if not isinstance(dependencies, list):
         raise HubError("state.corrupt", tr("err.state.corrupt", label=f"tasks[{row['task_id']}].depends_on", exc="not array"))
     items: list[dict[str, Any]] = []
+    unmet: list[dict[str, Any]] = []
+    step = db.chain_step(conn, row["task_id"]) if dependencies else None
     for task_id in dependencies:
-        dependency = conn.execute("SELECT status FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-        items.append({"task_id": task_id, "status": dependency["status"] if dependency else "missing"})
-    unmet = [item for item in items if item["status"] != "closed"]
+        dependency = conn.execute(
+            "SELECT tasks.status, s.chain_id, s.position, s.submission_id "
+            "FROM tasks LEFT JOIN task_chain_steps s USING(task_id) WHERE tasks.task_id=?", (task_id,)
+        ).fetchone()
+        item = {"task_id": task_id, "status": dependency["status"] if dependency else "missing"}
+        items.append(item)
+        checked_predecessor = (
+            step is not None and dependency is not None and dependency["status"] == "review"
+            and dependency["chain_id"] == step["chain_id"] and dependency["position"] == step["position"] - 1
+            and dependency["submission_id"] is not None
+        )
+        if item["status"] != "closed" and not checked_predecessor:
+            unmet.append(item)
     return {"satisfied": not unmet, "items": items, "unmet": unmet}
 
 
@@ -422,6 +435,8 @@ def dependency_freshness(
     conn: sqlite3.Connection, config: dict[str, Any], row: sqlite3.Row, state: dict[str, Any]
 ) -> list[dict[str, Any]]:
     """Report closed dependencies whose merge commit is not contained in the task base."""
+    if not state["items"] or db.chain_step(conn, row["task_id"]) is not None:
+        return []
     stale: list[dict[str, Any]] = []
     for item in state["items"]:
         if item["status"] != "closed":
@@ -440,6 +455,17 @@ def dependency_freshness(
         if not git_ops.git_ok(config, "merge-base", "--is-ancestor", merge_commit, row["base_commit"]):
             stale.append({"task_id": item["task_id"], "merge_commit": merge_commit})
     return stale
+
+
+def claim_dependency_issue(
+    conn: sqlite3.Connection, config: dict[str, Any], row: sqlite3.Row, state: dict[str, Any],
+) -> tuple[str, list[dict[str, Any]]] | None:
+    if state["unmet"]:
+        return "dependency.unmet", state["unmet"]
+    stale = dependency_freshness(conn, config, row, state)
+    if stale:
+        return "dependency.stale_base", stale
+    return None
 
 
 def dependents_of(conn: sqlite3.Connection, task_id: str) -> list[dict[str, Any]]:
@@ -603,9 +629,13 @@ def check_task_constraints(
     config: dict[str, Any],
     spec: dict[str, Any],
     replacing: str | None = None,
+    *,
+    pending: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     task_id, chain_id = spec["id"], spec["chain_id"]
-    if conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone():
+    pending = pending or []
+    pending_ids = [other["id"] for other in pending]
+    if task_id in pending_ids or conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone():
         raise HubError("contract.invalid", tr("err.contract.dup_task_id", task_id=task_id))
     naming = config.get("task_naming", {})
     if naming:
@@ -613,7 +643,7 @@ def check_task_constraints(
             "SELECT 1 FROM tasks WHERE chain_id=? AND status NOT IN ('closed','cancelled') AND task_id != ?",
             (chain_id, replacing or ""),
         ).fetchone()
-        if conflict:
+        if conflict or any(other["chain_id"] == chain_id for other in pending):
             raise HubError("contract.invalid", tr("err.contract.dup_chain", chain_id=chain_id))
         match = re.fullmatch(naming["task_pattern"], task_id)
         if not match or "seq" not in match.groupdict():
@@ -623,8 +653,9 @@ def check_task_constraints(
         except (TypeError, ValueError) as exc:
             raise HubError("contract.invalid", tr("err.contract.non_numeric_seq", task_id=task_id)) from exc
         existing_seqs = set()
-        for row in conn.execute("SELECT task_id FROM tasks"):
-            existing = re.fullmatch(naming["task_pattern"], row["task_id"])
+        existing_ids = [row["task_id"] for row in conn.execute("SELECT task_id FROM tasks")]
+        for existing_id in existing_ids + pending_ids:
+            existing = re.fullmatch(naming["task_pattern"], existing_id)
             if existing and "seq" in existing.groupdict():
                 try:
                     existing_seqs.add(int(existing.group("seq")))
@@ -651,6 +682,8 @@ def check_task_constraints(
     if replacing and replacing in spec["depends_on"]:
         raise HubError("contract.invalid", tr("err.contract.supersede_self_dep", replacing=replacing))
     for dependency in spec["depends_on"]:
+        if dependency in pending_ids:
+            continue
         row = conn.execute("SELECT status FROM tasks WHERE task_id=?", (dependency,)).fetchone()
         if not row:
             raise HubError("dependency.unmet", tr("err.dep.missing", dependency=dependency))
