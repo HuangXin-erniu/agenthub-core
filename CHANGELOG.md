@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.5.5 — 2026-12-08
+
+### Added
+
+- Publish a task chain in one transaction with `chain post` and preview it with `--dry-run`. Checked steps hand their commit and evidence to the next assignee. Review or append a correction at the end, then verify the cumulative Git integration and close all steps together.
+- Wait for a ready task with `next --available --wait SECONDS`. Move an in-progress claim to a new window with `handoff --to-session` after recording a checkpoint.
+
+### Fixed
+
+- Report the capacity limit when `next --available` has no free slot for the executor.
+- Skip standalone tasks whose fixed base lacks integrated dependencies. A named claim reports `dependency.stale_base` with the missing commits and guidance to replace the contract.
+
+### Upgrade notes
+
+Configuration stays at Schema 1. Upgrade the authority before its clients. On first open, SQLite Schema 5 is backed up and upgraded to Schema 6. Schema 4 databases go through the existing Schema 5 migration and keep both backups. To run an older authority, stop the new runtime and restore the backup for the schema that the older runtime reads.
+
 ## 2.5.2 — 2026-12-05
 
 ### Fixed

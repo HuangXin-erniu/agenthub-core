@@ -235,6 +235,7 @@ class WheelTests(HubFixture):
             names = set(archive.namelist())
             self.assertNotIn("agent_hub.py", names)
             self.assertIn("agenthub/__init__.py", names)
+            self.assertIn("agenthub/chains.py", names)
             self.assertIn("agenthub/py.typed", names)
             self.assertIn("agenthub/schemas/task-contract.v2.schema.json", names)
 
@@ -245,7 +246,7 @@ class WheelTests(HubFixture):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout
 
-        for previous_version in ("2.4.6", "2.5.0", "2.5.1"):
+        for previous_version in ("2.4.6", "2.5.0", "2.5.1", "2.5.2"):
             with self.subTest(previous=previous_version):
                 previous_source = self.root / f"source-{previous_version}"
                 archive_data = release.git(ROOT, "archive", "--format=zip", f"v{previous_version}")
@@ -272,12 +273,14 @@ class WheelTests(HubFixture):
                 run(*install, "--upgrade", str(wheel))
                 self.assertEqual(run(str(agenthub), "--version").strip(), f"AgentHub {hub.VERSION}")
                 self.assertEqual(run(str(python), "-m", "agenthub", "--version").strip(), f"AgentHub {hub.VERSION}")
+                self.assertIn("review", run(str(agenthub), "chain", "--help"))
                 self.assertEqual(len(json.loads(run(str(agenthub), "schema", "list"))["data"]["schemas"]), 5)
                 self.assertEqual(self.config.read_bytes(), config_before)
                 self.assertEqual(state.read_bytes(), before)
                 data = json.loads(run(*cli, "context", "admin_agent"))["data"]
                 self.assertEqual(data["project"], "test")
                 self.assertEqual(data["decisions"][0]["decision_key"], "upgrade")
+                self.assertEqual((data["migration"]["from"], data["migration"]["to"]), (5, 6))
                 status = json.loads(run(*cli, "status", "admin_agent"))["data"]
                 self.assertEqual(status["version"], hub.VERSION)
 

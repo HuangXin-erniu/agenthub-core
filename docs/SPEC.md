@@ -29,6 +29,10 @@ Roles are additive. An Agent may hold `executor`, `decider` and `administrator`.
 | `decider` | `post`, `review`, `show`, `status`, `context`, `decision`, `audit`, `doctor` |
 | `executor` | `claim`, `next`, `checkpoint`, `submit`, `release`, `handoff`, `heartbeat`, `show`, `status`, `context`, `doctor` |
 
+Deciders and administrators can publish chains with `chain post` and inspect or review them
+with `chain show` and `chain review`. Administrators can run `chain close` and `chain cancel`.
+Executors get handoff evidence for their assigned steps through `next`, `claim`, and `show`.
+
 `schema` and `init-project` operate without a project registration or state database.
 
 Visibility:
@@ -105,12 +109,12 @@ one of these options is read on the calling device.
 | --- | --- |
 | `status` | List authorized task summaries; `--all`, `--mine`, `--assignee`, `--decision`, `--view` |
 | `context` | Unified workbench: focus packet, review queue, counts, recent decisions; `--view` |
-| `next` | Return the next execution focus; `--available` restricts to unclaimed work |
+| `next` | Return the next execution focus. Use `--available --wait SECONDS` to wait up to 60 seconds for claimable work |
 | `show` | Full task packet plus recent submissions; `--submissions N` (0-50), `--view` |
 | `post` | Publish an immutable task contract; `--dry-run` validates it before publishing |
 | `claim` | Claim a named task, or the next available task when the ID is omitted |
 | `release` | Return an in-progress task to ready; `--if-expired` requires an expired lease |
-| `handoff` | Move the active device after a current checkpoint |
+| `handoff` | Move the active device after a current checkpoint. Optionally transfer to a new window with `--to-session` |
 | `checkpoint` | Store progress, next step and evidence |
 | `heartbeat` | Refresh liveness, bind a session and optionally set a lease |
 | `submit` | Submit `completed` or `blocked` evidence |
@@ -124,6 +128,7 @@ one of these options is read on the calling device.
 | `schema` | Inspect or validate embedded Draft 2020-12 JSON Schemas (`list`, `show`, `validate`) |
 | `doctor` | Run non-mutating config, Git, SQLite and optional `--check-remote` SSH diagnostics |
 | `init-project` | Scaffold a local or remote project registration (`--mode local|remote`, `--dry-run`) |
+| `chain` | Publish, inspect, review, close, or cancel an ordered task chain |
 
 `rpc` exists only for the SSH proxy and is hidden from help, documentation and tests
 of the public surface.
@@ -175,6 +180,9 @@ transaction before creating the task and recording the publication event.
 | `contract.invalid` | Contract shape, naming or declaration is invalid |
 | `contract.budget` | Contract or JSON argument exceeds the configured size |
 | `dependency.unmet` | A declared dependency is missing, cancelled or not closed |
+| `dependency.stale_base` | A standalone task's fixed base lacks a closed dependency's merge commit |
+| `chain.not_found` | The requested chain does not exist |
+| `chain.state` | The operation requires a different chain state or tail submission |
 | `path.overlap` | `allowed_paths` overlap another active contract |
 | `path.boundary` | Submitted changes leave the contract path boundary |
 | `gate.failed` | A declared numeric gate did not pass |
@@ -212,7 +220,7 @@ Optional fields:
 | Field | Default |
 | --- | --- |
 | `forbidden_paths` | `[]`; forbidden patterns win over allowed ones |
-| `depends_on` | `[]`; every dependency must be `closed` before claim |
+| `depends_on` | `[]`. Standalone dependencies must be closed and their merges must be ancestors of the task base. Chains supply the predecessor automatically |
 | `gates` | `[]`; each gate is `{id, metric, operator, threshold, source?}` |
 | `artifacts` | `[]`; POSIX paths under `execution.artifact_root` |
 | `allow_path_overlap` | `false`; explicit acknowledgement of an overlap |
@@ -251,6 +259,42 @@ Submission result:
 a `gates` or `diff_stats` field. A completed submission missing gate results is rejected.
 A failed gate is rejected for `completed` and accepted for `blocked`; `review approve`
 recomputes the gate result instead of trusting any stored pass flag.
+
+### 5.1 Ordered task chains
+
+`chain post <agent> --spec @chain.json [--dry-run]` takes `id`, `title`, `decision_key`,
+`target_branch`, and an ordered `steps` array. Each step is a Task Contract 2.0 object
+with `decision_key`, `base_commit`, and `depends_on` supplied by the chain. Project task
+numbering and lineage rules apply to the step contracts. The chain ID is a separate
+identifier from each step's existing `chain_id` lineage field. Dry-run validates the
+batch from a read-only snapshot. Publication validates again and stores the entire
+batch in one transaction, starting from the authority's current target branch commit.
+
+A completed step moves to `review`, which indicates that its verified submission awaits
+the final chain review. The same transaction records the evidence, clears its claim,
+and pins the successor's working base to that exact Git commit. Each successor compares
+its changes against its own working base. `next` and `claim` return that base as
+`task.base_commit` and the preceding commit, summary, tests and evidence under
+`task.chain.previous`. The executor can claim `submit`'s `chain.next_task_id` when its
+`next_assignee` matches. Failed checks leave the current step in progress. A `blocked`
+submission holds the chain until an eligible reviewer requeues the task with
+`review --action rework`. A standalone task that depends on a chain step waits for
+verified integration of the whole chain.
+
+- `chain show <reviewer> <id>` returns the steps, cumulative diff stats, the last checked
+  commit and branch, and `tail_submission_id`. `context.chain_review_queue` contains one
+  entry per chain ready for final review.
+- `chain review <reviewer> <id> --action approve --submission-id ID --note TEXT` binds
+  approval to the current tail and all checked submissions. A reviewer who executed
+  any step is subject to the project's self-review policy. To append a correction,
+  use `--action rework --fix @step.json` with the same tail submission ID. The fix inherits
+  the preceding commit and the next review covers the entire updated chain.
+- After integrating the approved head through Git or a PR, run
+  `chain close <admin> <id> --note TEXT [--merge-commit SHA] [--merge-strategy ancestor|squash|rebase]`.
+  The default merge commit is the authority's target branch HEAD. Verification uses
+  the cumulative chain change. The authority closes all member tasks together before
+  cleaning their worktrees. `chain cancel <admin> <id> --reason TEXT` cancels the chain
+  and preserves its worktrees and evidence.
 
 ## 6. Project configuration
 
@@ -296,9 +340,9 @@ Configuration schema is `1`. The canonical keys are:
   `multiple_tasks_per_executor` without `max_active_tasks_per_executor`, loading fails
   instead of silently reducing concurrency to one.
 
-## 7. State schema 5
+## 7. State schema 6
 
-New databases are initialized atomically. An empty, identifiable Schema 5 initialization
+New databases are initialized atomically. An empty, identifiable runtime schema initialization
 remnant can be completed; unrecognized or populated partial databases require operator recovery.
 
 `status`, `context`, `next`, `show` and `audit` read SQLite fields from a single snapshot.
@@ -316,17 +360,19 @@ claim_generation, created_at, updated_at, cancelled_at, cancelled_by,
 cancel_reason
 ```
 
-- `contract_json` is the contract source of truth. `id`, `title`, `assignee`,
+- `contract_json` is the published contract source of truth. `id`, `title`, `assignee`,
   `decision_key`, `base_commit`, `priority` and `chain_id` are denormalized columns
-  for queries; insert writes both.
+  for queries. For a chain step, the task row's `base_commit` records the effective working base.
 - `submissions` is the execution-result source of truth. `approved_submission_id`
   points at the submission that `review approve` accepted; `close` reads it.
 - `checkpoints` stores per-generation progress. `events` is the append-only audit log.
 - `decisions` is the current decision snapshot; `decision_revisions` is its history.
+- `task_chains` stores workflow state, target and original base. `task_chain_steps`
+  stores ordered membership and the checked submission for each step.
 
 ### 7.1 Migration
 
-On first open, a schema 4 database is migrated in place:
+On first open, a Schema 4 database is migrated to Schema 5:
 
 1. Acquire `BEGIN IMMEDIATE`.
 2. Copy the database to `state.db.v4-<UTC timestamp>.bak` through the SQLite backup
@@ -337,9 +383,10 @@ On first open, a schema 4 database is migrated in place:
 4. Drop/rename the table, recreate indexes, run `PRAGMA foreign_key_check`, update
    metadata and commit. Failure rolls back and leaves schema 4 intact.
 
-Schema 5 is not readable by 2.4.3. To downgrade, stop the authority, restore the
-generated v4 backup and start the older runtime. The generated backup is the only
-supported rollback path.
+The Schema 5 to 6 migration takes a write transaction, creates a
+`state.db.v5-<UTC timestamp>.bak` SQLite backup, and adds the chain tables. It keeps
+existing tasks, ownership, submissions and audit history. To downgrade, stop the
+authority and restore the backup matching the older runtime's schema before restarting.
 
 ## 8. Sessions, leases and concurrency
 
@@ -350,6 +397,9 @@ supported rollback path.
   next step. After the old window stops, use the recorded session and device to
   resume. To change devices, checkpoint then hand off from the active device and
   continue on the returned `to_device`, using `session` when the claim has one.
+- To move the claim to a different window, bind the original window's session,
+  save a checkpoint, and add `--to-session <new_id>` to the handoff. The same worktree
+  stays attached to the task. Further writes require the new session and device.
 - An executor's `release` must come from the active device. An administrator can
   still release another executor's claim.
 - `execution.session_policy=required` makes a session mandatory for `claim`; an
@@ -361,6 +411,9 @@ supported rollback path.
   use `release --if-expired` when the stored heartbeat proves expiry.
 - `next --available` and `claim` without a task ID take only unclaimed ready work for
   the caller and skip dependency-blocked tasks with a reason.
+- `next --available` returns `task: null` and `blocked_reason: "task.capacity"` if the
+  executor has no free slot. `--wait` uses a fresh read snapshot on each poll and
+  releases it before sleeping. Availability is advisory until `claim` succeeds.
 
 ## 9. Routing and deployment
 
