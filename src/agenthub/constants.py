@@ -6,13 +6,12 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-VERSION = "2.5.5"
-SCHEMA_VERSION = 6
+VERSION = "2.6.0"
+SCHEMA_VERSION = 7
 CONFIG_SCHEMA = 1
 
 MAX_CONTRACT_BYTES = 16_384
 MAX_CONTRACT_BYTES_CEILING = 65_536
-MAX_ACTIVE_TASKS_CEILING = 32
 MAX_LEASE_MINUTES = 10_080
 MAX_SUBMISSIONS = 50
 MAX_WAIT_SECONDS = 60
@@ -41,11 +40,9 @@ GATE_COMPARE: dict[str, Callable[[float, float], bool]] = {
 
 PUBLIC_COMMANDS = (
     "status",
-    "context",
-    "next",
+    "start",
     "show",
     "post",
-    "claim",
     "release",
     "handoff",
     "checkpoint",
@@ -63,7 +60,7 @@ PUBLIC_COMMANDS = (
     "init-project",
     "chain",
 )
-HIDDEN_COMMANDS = frozenset({"rpc"})
+HIDDEN_COMMANDS = frozenset({"rpc", "claim", "next", "context"})
 COMMANDS = frozenset(PUBLIC_COMMANDS) | HIDDEN_COMMANDS
 
 PERMISSIONS: dict[str, set[str]] = {
@@ -158,6 +155,7 @@ ERROR_CODES = frozenset({
     "dependency.stale_base",
     "chain.not_found",
     "chain.state",
+    "work.inactive",
     "path.overlap",
     "path.boundary",
     "gate.failed",

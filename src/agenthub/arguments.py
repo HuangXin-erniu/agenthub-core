@@ -14,6 +14,7 @@ JSON_OPTIONS = {
     "submit": "--result",
     "chain post": "--spec",
     "chain review": "--fix",
+    "review": "--fix",
 }
 
 
@@ -22,6 +23,7 @@ def add_global_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config")
     parser.add_argument("--state")
     parser.add_argument("--device", default=os.environ.get("AGENTHUB_DEVICE"))
+    parser.add_argument("--agent", dest="default_agent", default=os.environ.get("AGENTHUB_AGENT"))
     parser.add_argument("--session", default=os.environ.get("AGENTHUB_SESSION"))
     parser.add_argument("--lang")
     parser.add_argument("--compact", action="store_true", help="emit single-line compact JSON")

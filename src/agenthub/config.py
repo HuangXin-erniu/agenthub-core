@@ -9,7 +9,6 @@ from typing import Any
 
 from .constants import (
     CONFIG_SCHEMA,
-    MAX_ACTIVE_TASKS_CEILING,
     MAX_CONTRACT_BYTES,
     MAX_CONTRACT_BYTES_CEILING,
     PERMISSIONS,
@@ -42,11 +41,15 @@ def session_policy(config: dict[str, Any]) -> str:
     return str(config.get("execution", {}).get("session_policy", "optional"))
 
 
-def project_task_limit(config: dict[str, Any]) -> int:
-    return int(config.get("execution", {}).get("max_active_tasks_per_executor", 1))
+def project_task_limit(config: dict[str, Any]) -> int | None:
+    execution = config["execution"]
+    configured = execution.get("max_active_tasks_per_executor")
+    if configured is None and execution.get("concurrency") == "one_active_task_per_executor":
+        return 1
+    return int(configured) if configured is not None else None
 
 
-def task_limit(config: dict[str, Any], agent: str) -> int:
+def task_limit(config: dict[str, Any], agent: str) -> int | None:
     limit = config["agents"].get(agent, {}).get("max_active_tasks")
     return project_task_limit(config) if limit is None else int(limit)
 
@@ -86,10 +89,10 @@ def validate_execution_config(execution: dict[str, Any], *, shell: str | None = 
     legacy_isolation = execution.get("isolation")
     if legacy_isolation is not None and legacy_isolation != "git_worktree_per_task":
         raise HubError("config.invalid", tr("err.config.isolation_value"))
-    maximum = execution.get("max_active_tasks_per_executor", 1)
-    if type(maximum) is not int or not 1 <= maximum <= MAX_ACTIVE_TASKS_CEILING:
-        raise HubError("config.invalid", tr("err.config.max_active", ceiling=MAX_ACTIVE_TASKS_CEILING))
-    if legacy_concurrency == "one_active_task_per_executor" and maximum != 1:
+    maximum = execution.get("max_active_tasks_per_executor")
+    if "max_active_tasks_per_executor" in execution and (type(maximum) is not int or maximum < 1):
+        raise HubError("config.invalid", tr("err.config.max_active"))
+    if legacy_concurrency == "one_active_task_per_executor" and maximum not in (None, 1):
         raise HubError("config.invalid", tr("err.config.one_active_mismatch"))
     max_contract = execution.get("max_contract_bytes", MAX_CONTRACT_BYTES)
     if type(max_contract) is not int or not 4096 <= max_contract <= MAX_CONTRACT_BYTES_CEILING:
@@ -209,6 +212,15 @@ def validate_config(config: Any, *, offline: bool = False) -> dict[str, Any]:
     shell = remote.get("shell")
     validate_execution_config(execution, shell=shell if isinstance(shell, str) else None, offline=offline)
     limit = project_task_limit(config)
+    if "target_branch" in execution and not _path_value(execution["target_branch"]):
+        raise HubError("config.invalid", tr("err.config.target_branch"))
+    if "default_executor" in execution:
+        default_executor = execution["default_executor"]
+        if not isinstance(default_executor, str):
+            raise HubError("config.invalid", tr("err.config.default_executor"))
+        info = config["agents"].get(default_executor, {})
+        if not has_executor_role(info) or not info.get("enabled", True):
+            raise HubError("config.invalid", tr("err.config.default_executor"))
     for agent_id, info in config["agents"].items():
         override = info.get("max_active_tasks")
         if override is None:
@@ -217,16 +229,15 @@ def validate_config(config: Any, *, offline: bool = False) -> dict[str, Any]:
             raise HubError(
                 "config.invalid", tr("err.config.agent_max_active_role", agent_id=agent_id)
             )
-        if type(override) is not int or not 1 <= override <= MAX_ACTIVE_TASKS_CEILING:
+        if type(override) is not int or override < 1:
             raise HubError(
                 "config.invalid",
                 tr(
                     "err.config.agent_max_active_range",
                     agent_id=agent_id,
-                    ceiling=MAX_ACTIVE_TASKS_CEILING,
                 ),
             )
-        if override > limit:
+        if limit is not None and override > limit:
             raise HubError(
                 "config.invalid",
                 tr("err.config.agent_max_active_exceeds", agent_id=agent_id, limit=limit),
@@ -259,6 +270,11 @@ def validate_config(config: Any, *, offline: bool = False) -> dict[str, Any]:
             raise HubError("config.invalid", tr("err.config.naming_seq_task"))
         if "seq" not in chain_re.groupindex:
             raise HubError("config.invalid", tr("err.config.naming_seq_chain"))
+        for key in ("task_template", "chain_template"):
+            if key in naming and (
+                not isinstance(naming[key], str) or naming[key].count("{seq}") != 1
+            ):
+                raise HubError("config.invalid", tr("err.config.naming_template", key=key))
     deployment = config.get("deployment", {})
     expected_adapter = {
         "windows_cmd": "ssh_atomic_windows",

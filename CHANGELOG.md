@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.0 — 2026-12-08
+
+- Publish a task from a goal and acceptance criteria. Start and resume work with one window binding, submit its Git HEAD, and transfer progress and ownership together.
+- Run independent tasks across windows without a default concurrency ceiling. Queue overlapping paths and keep each chain ordered.
+- Use `status` for review queues and the unified `review` and `close` endpoints. The older entry points are available as migration aliases outside the standard help.
+- Upgrade the authority first. Schema 7 adds dispatch state and backs up the earlier SQLite schema before migration. Explicit project concurrency limits still apply.
+
 ## 2.5.5 — 2026-12-08
 
 ### Added

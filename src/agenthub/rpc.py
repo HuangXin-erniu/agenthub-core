@@ -9,7 +9,7 @@ import sys
 from typing import Any
 
 from .arguments import split_command as split_command
-from .constants import PUBLIC_COMMANDS
+from .constants import COMMANDS
 from .contracts import expand_command_files
 from .db import json_dump
 from .errors import HubError
@@ -37,6 +37,7 @@ def proxy_to_authority(
     *,
     lang: str | None = None,
     compact: bool = False,
+    agent: str | None = None,
 ) -> int:
     remote = config.get("remote") or {}
     host = remote.get("ssh_host")
@@ -54,6 +55,8 @@ def proxy_to_authority(
         payload_obj["lang"] = lang
     if compact:
         payload_obj["compact"] = True
+    if agent:
+        payload_obj["agent"] = agent
     try:
         payload = json_dump(payload_obj).encode("utf-8")
     except UnicodeError as exc:
@@ -104,6 +107,11 @@ def rpc_argv(payload: str) -> tuple[str, str | None, bool, str | None, bool, lis
     argv = value["argv"]
     if not argv or any(not isinstance(arg, str) or "\0" in arg for arg in argv):
         raise HubError("input.invalid", tr("err.input.rpc_shape"))
-    if argv[0] not in PUBLIC_COMMANDS or argv[0] in {"init-project", "schema"}:
+    if argv[0] not in COMMANDS or argv[0] in {"rpc", "init-project", "schema"}:
         raise HubError("input.invalid", tr("err.input.rpc_nested"))
+    agent = value.get("agent")
+    if agent is not None:
+        if not isinstance(agent, str) or not agent.strip() or "\0" in agent:
+            raise HubError("input.invalid", tr("err.input.rpc_shape"))
+        argv = [f"--agent={agent}", *argv]
     return value["device"], session, text, lang, compact, argv
