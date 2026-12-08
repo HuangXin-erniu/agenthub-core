@@ -92,15 +92,21 @@ Each task keeps its own worktree, branch and active device. `claim <agent>` with
 task ID selects the next available task; `release` returns a stuck in-progress task to
 `ready` without deleting its worktree. Only `in_progress` tasks consume a slot.
 
+Use `next --available --wait 60` in an active window to wait for an assigned step. To
+transfer the current task to a new window, checkpoint first and specify both
+`handoff --to-device <device> --to-session <window_id>`. The device may stay the same.
+
 ## Upgrading a registration
 
 1. Back up the authority SQLite database in an SQLite-aware way.
 2. Install the runtime and update role instructions for the current command surface.
-3. The first write command migrates schema 4 to schema 5 after writing a `v4` backup.
+3. The first state-opening command migrates SQLite Schema 5 to 6 after writing a
+   `v5` backup. Schema 4 goes through Schema 5 and also gets a `v4` backup.
 4. Remove obsolete optional keys and run `doctor` + audit + tests.
 5. Deploy with `scripts/deploy_project.py` (supports legacy `../../agent_hub.py` entries
    by expanding `src/agenthub` automatically), then run `--verify` and the authority
    smoke test. Deployment never touches state.
 
-Schema 5 is not readable by 2.4.3. To roll back, stop the authority, restore the
-generated `state.db.v4-<timestamp>.bak`, and run the older runtime.
+To roll back, stop the authority, restore the backup matching the older runtime's
+schema, and start that runtime. Backups use the original database name followed by
+`.v4-<timestamp>.bak` or `.v5-<timestamp>.bak`.

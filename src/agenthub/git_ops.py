@@ -220,18 +220,37 @@ def verify_task_worktree(
     return path
 
 
-def ensure_worktree(config: dict[str, Any], row: sqlite3.Row) -> None:
+def ensure_worktree(config: dict[str, Any], row: sqlite3.Row, *, check_base: bool = False) -> None:
     path = expected_worktree(config, row)
     if path.exists():
         verify_task_worktree(config, row)
+        if check_base:
+            _verify_resume_base(config, row, "HEAD", cwd=str(path))
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    branch_exists = bool(git(config, "show-ref", "--verify", f"refs/heads/{row['branch']}", check=False))
+    branch_ref = f"refs/heads/{row['branch']}"
+    branch_exists = bool(git(config, "show-ref", "--verify", branch_ref, check=False))
+    if check_base and branch_exists:
+        _verify_resume_base(config, row, branch_ref)
     args = ["worktree", "add"]
     if not branch_exists:
         args.extend(["-b", row["branch"]])
     args.extend([str(path), row["branch"] if branch_exists else row["base_commit"]])
     git(config, *args)
+
+
+def _verify_resume_base(
+    config: dict[str, Any], row: sqlite3.Row, ref: str, *, cwd: str | None = None,
+) -> None:
+    base = row["base_commit"]
+    if row["claim_generation"] == 0:
+        valid = git(config, "rev-parse", "--verify", ref, cwd=cwd) == base
+        if valid and cwd is not None:
+            valid = not git(config, "status", "--porcelain", cwd=cwd)
+    else:
+        valid = git_ok(config, "merge-base", "--is-ancestor", base, ref, cwd=cwd)
+    if not valid:
+        raise HubError("git.error", tr("err.git.chain_worktree_base", task_id=row["task_id"], base=base))
 
 
 def repository_snapshot(config: dict[str, Any]) -> dict[str, Any]:
@@ -269,6 +288,38 @@ def remove_verified_branch(config: dict[str, Any], branch: str, commit: str, tar
         return False
     git(config, "update-ref", "-d", ref, commit)
     return True
+
+
+def checked_worktree_for_close(config: dict[str, Any], row: sqlite3.Row, commit: str) -> Path | None:
+    worktree = expected_worktree(config, row)
+    if not worktree.exists():
+        return None
+    verify_task_worktree(config, row)
+    if git(config, "status", "--porcelain", cwd=str(worktree)):
+        raise HubError("git.error", tr("err.git.close_dirty"))
+    head = git(config, "rev-parse", "HEAD", cwd=str(worktree))
+    if head != commit:
+        raise HubError("git.error", tr("err.git.close_head_mismatch", head=head, task_commit=commit))
+    return worktree
+
+
+def cleanup_closed_task(
+    config: dict[str, Any], worktree: Path | None, branch: str, commit: str, target: str, *, remove_branch: bool,
+) -> list[str]:
+    errors: list[str] = []
+    if worktree is not None:
+        try:
+            git(config, "worktree", "remove", str(worktree))
+        except (HubError, OSError) as exc:
+            errors.append(f"worktree: {exc}")
+    if remove_branch and branch != target:
+        try:
+            if git(config, "show-ref", "--verify", f"refs/heads/{branch}", check=False):
+                if not remove_verified_branch(config, branch, commit, target):
+                    errors.append(f"branch: {branch} left in place")
+        except (HubError, OSError) as exc:
+            errors.append(f"branch: {exc}")
+    return errors
 
 
 def target_commit(config: dict[str, Any], merge_commit: str, target_branch: str) -> str:
