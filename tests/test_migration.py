@@ -35,7 +35,7 @@ class MigrationTests(HubFixture):
         data = self.call("--device", "client_primary", "status", "admin_agent")
         migration = data["migration"]
         self.assertEqual(migration["from"], 4)
-        self.assertEqual(migration["to"], 5)
+        self.assertEqual(migration["to"], 6)
         self.assertEqual(migration["tasks"], 4)
         backup = Path(migration["backup"])
         self.assertTrue(backup.exists())
@@ -48,7 +48,11 @@ class MigrationTests(HubFixture):
             violations = conn.execute("PRAGMA foreign_key_check").fetchall()
         finally:
             conn.close()
-        self.assertEqual(metadata["schema_version"], "5")
+        self.assertEqual(metadata["schema_version"], "6")
+        with contextlib.closing(sqlite3.connect(migration["schema5_backup"])) as intermediate:
+            self.assertEqual(intermediate.execute(
+                "SELECT value FROM metadata WHERE key='schema_version'"
+            ).fetchone()[0], "5")
         self.assertEqual(metadata["agenthub_version"], hub.VERSION)
         self.assertEqual(len(columns), 26)
         self.assertEqual(set(rows), {"T-CLOSED", "T-APPROVED", "T-ACTIVE", "T-BLOCKED"})
@@ -96,7 +100,7 @@ class MigrationTests(HubFixture):
         self.prepare_v4()
         conn = sqlite3.connect(self.state)
         try:
-            conn.execute("UPDATE metadata SET value='6' WHERE key='schema_version'")
+            conn.execute("UPDATE metadata SET value='7' WHERE key='schema_version'")
             conn.commit()
         finally:
             conn.close()
@@ -179,7 +183,7 @@ class MigrationTests(HubFixture):
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"tasks", "checkpoints", "submissions"} <= tables)
 
-    def test_existing_v5_repairs_indexes_and_version_markers(self):
+    def test_current_schema_repairs_indexes_and_version_markers(self):
         self.decide()
         with contextlib.closing(sqlite3.connect(self.state)) as conn, conn:
             conn.execute("DROP INDEX idx_tasks_assignee")
@@ -190,10 +194,36 @@ class MigrationTests(HubFixture):
         self.assertNotIn("migration", result)
         with contextlib.closing(sqlite3.connect(self.state)) as conn:
             metadata = dict(conn.execute("SELECT key,value FROM metadata"))
-            self.assertEqual(metadata["schema_version"], "5")
+            self.assertEqual(metadata["schema_version"], "6")
             self.assertEqual(metadata["agenthub_version"], hub.VERSION)
             indexes = {row[1] for row in conn.execute("PRAGMA index_list(tasks)")}
             self.assertIn("idx_tasks_assignee", indexes)
+
+    def test_v5_migration_preserves_active_state_and_produces_readable_backup(self):
+        from agenthub import db
+
+        self.decide()
+        self.post()
+        self.claim("T-1", session="active-window")
+        with contextlib.closing(sqlite3.connect(self.state)) as conn, conn:
+            conn.execute("DROP TABLE task_chain_steps")
+            conn.execute("DROP TABLE task_chains")
+            conn.execute("UPDATE metadata SET value='5' WHERE key='schema_version'")
+            conn.execute("UPDATE metadata SET value='2.5.2' WHERE key='agenthub_version'")
+
+        result = self.call("--device", "authority", "--session", "active-window", "next", "worker_a")
+        self.assertEqual(result["task"]["claim_session"], "active-window")
+        migration = result["migration"]
+        self.assertEqual((migration["from"], migration["to"]), (5, 6))
+        backup = Path(migration["backup"])
+        self.assertTrue(backup.match("state.db.v5-*.bak"))
+        with contextlib.closing(db.connect(backup, read_only=True)) as conn:
+            self.assertEqual(db.read_schema_version(conn), 5)
+            self.assertEqual(db.load_task(conn, "T-1")["claim_session"], "active-window")
+        with contextlib.closing(db.connect(self.state, read_only=True)) as conn:
+            self.assertEqual(db.read_schema_version(conn), 6)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_chain_steps").fetchone()[0], 0)
+        self.assertNotIn("migration", self.call("--device", "authority", "next", "worker_a"))
 
     def test_non_agenthub_database_is_not_modified(self):
         with contextlib.closing(sqlite3.connect(self.state)) as conn, conn:

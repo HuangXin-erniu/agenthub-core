@@ -106,6 +106,16 @@ class ConcurrencyTests(HubFixture):
         empty = self.call("--device", "authority", "next", "worker_a", "--available")
         self.assertIsNone(empty["task"])
 
+    def test_next_available_reports_capacity_even_when_unclaimed_work_exists(self):
+        self.decide()
+        self.post("T-1")
+        self.post("T-2")
+        self.claim("T-1", session="busy-window")
+        available = self.call("--device", "authority", "--session", "idle-window", "next", "worker_a", "--available")
+        self.assertIsNone(available["task"])
+        self.assertEqual(available["blocked_reason"], "task.capacity")
+        self.assertEqual(available["concurrency"], {"active": 1, "limit": 1})
+
     def test_claim_without_task_id_assigns_distinct_tasks_and_reports_empty(self):
         self.configure(max_active_tasks_per_executor=2)
         self.decide()

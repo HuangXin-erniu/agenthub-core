@@ -219,6 +219,24 @@ class ContractTests(HubFixture):
         self.assertTrue(shown["task"]["dependencies"]["satisfied"])
         self.assertEqual(shown["task"]["dependencies"]["stale_base"], [])
 
+    def test_preposted_legacy_dependency_cannot_be_claimed_from_stale_base(self):
+        self.decide()
+        self.post(self.packet("T-A"))
+        self.post(self.packet("T-B", depends_on=["T-A"]))
+        self.claim("T-A")
+        self.close_task("T-A")
+        available = self.call("--device", "authority", "next", "worker_a", "--available")
+        self.assertIsNone(available["task"])
+        self.assertEqual(available["excluded"][0]["reason"], "dependency.stale_base")
+        automatic = self.claim()
+        self.assertIsNone(automatic["task"])
+        self.assertEqual(automatic["skipped"][0]["reason"], "dependency.stale_base")
+        error = self.call_error("--device", "authority", "claim", "worker_a", "T-B")
+        self.assertEqual(error.code, "dependency.stale_base")
+        self.assertEqual(error.details["dependencies"][0]["task_id"], "T-A")
+        self.assertIn("supersede", error.hint)
+        self.assertFalse(self.worktree("T-B").exists())
+
     def test_dependency_must_exist_and_not_be_cancelled(self):
         self.decide()
         with self.assertRaises(hub.HubError) as raised:
@@ -291,7 +309,7 @@ class ContractTests(HubFixture):
         self.assertIn("approved_submission_id", columns)
         for removed in ("result_json", "objective", "scope_json", "gates_json", "depends_on_json"):
             self.assertNotIn(removed, columns)
-        self.assertEqual(metadata["schema_version"], "5")
+        self.assertEqual(metadata["schema_version"], "6")
         self.assertEqual(metadata["agenthub_version"], hub.VERSION)
 
     def test_status_filters_by_decision_and_rejects_unknown_keys(self):

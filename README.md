@@ -50,9 +50,11 @@ Check that `doctor` returns `data.ok: true` and `context` shows project `demo` w
 
 Each project uses one authority host for its Git repository, worktrees, and SQLite state. Run the CLI locally or connect to the authority over SSH. See the [trust boundary](docs/SPEC.md#1-scope-and-trust-boundary) for how workflow roles relate to host access.
 
+For long work, publish an ordered chain. Each checked step gives the next executor its commit and evidence. The team reviews and integrates the result after the final step. [Ordered task chains](docs/SPEC.md#51-ordered-task-chains)
+
 ## Documentation
 
-- [Run the full task walkthrough](docs/QUICKSTART.md) to publish, claim, review, integrate, and close a demo task.
+- [Run the task walkthroughs](docs/QUICKSTART.md) for a standalone task and an ordered chain.
 - [Register a project](docs/PROJECT_REGISTRATION.md) to configure agents, devices, paths, and a local or remote authority.
 - [Read the Core specification](docs/SPEC.md) for contracts, CLI behavior, roles, task state, and deployment.
 - [Browse the changelog](CHANGELOG.md) for version changes or consult the [release process](RELEASING.md) for maintainer instructions.

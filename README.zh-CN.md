@@ -50,9 +50,11 @@ agenthub --config ./demo-registration/project.json --device local context decide
 
 每个项目由一台权威主机管理 Git 仓库、工作树和 SQLite 状态。可以在本机运行 CLI，也可以通过 SSH 连接权威端。有关工作流角色和主机访问权限的说明见[信任边界](docs/SPEC.md#1-scope-and-trust-boundary)。
 
+长任务可以一次发布为有序任务链。每步通过检查后，下一位执行者接收这一提交和证据。最后一步完成后，团队统一复核和集成。[有序任务链](docs/SPEC.md#51-ordered-task-chains)
+
 ## 文档
 
-- [完成任务演练](docs/QUICKSTART.md)，在示例仓库中发布、认领、复核、集成并关闭任务。
+- [完成任务演练](docs/QUICKSTART.md)，体验单任务和有序任务链的完整流程。
 - [注册项目](docs/PROJECT_REGISTRATION.md)，配置 Agent、设备、路径以及本地或远程权威端。
 - [阅读核心规范](docs/SPEC.md)，了解合同、CLI 行为、角色、任务状态和部署。
 - [查阅变更日志](CHANGELOG.md)了解版本变化，维护者可参考[发布流程](RELEASING.md)。

@@ -6,8 +6,8 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-VERSION = "2.5.2"
-SCHEMA_VERSION = 5
+VERSION = "2.5.5"
+SCHEMA_VERSION = 6
 CONFIG_SCHEMA = 1
 
 MAX_CONTRACT_BYTES = 16_384
@@ -15,6 +15,8 @@ MAX_CONTRACT_BYTES_CEILING = 65_536
 MAX_ACTIVE_TASKS_CEILING = 32
 MAX_LEASE_MINUTES = 10_080
 MAX_SUBMISSIONS = 50
+MAX_WAIT_SECONDS = 60
+MAX_CHAIN_SPEC_BYTES = 262_144
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_ROOT.parent.parent if PACKAGE_ROOT.parent.name == "src" else PACKAGE_ROOT.parent
@@ -59,6 +61,7 @@ PUBLIC_COMMANDS = (
     "schema",
     "doctor",
     "init-project",
+    "chain",
 )
 HIDDEN_COMMANDS = frozenset({"rpc"})
 COMMANDS = frozenset(PUBLIC_COMMANDS) | HIDDEN_COMMANDS
@@ -152,6 +155,9 @@ ERROR_CODES = frozenset({
     "contract.invalid",
     "contract.budget",
     "dependency.unmet",
+    "dependency.stale_base",
+    "chain.not_found",
+    "chain.state",
     "path.overlap",
     "path.boundary",
     "gate.failed",

@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, cast
 
-from . import contracts, db, git_ops
+from . import chains, contracts, db, git_ops
 from .config import (
     agent_roles,
     has_executor_role,
@@ -215,6 +215,9 @@ def task_packet(
         "latest_review": latest_review(conn, row["task_id"]),
         "dependencies": dependencies,
     }
+    chain = chains.step_context(conn, row["task_id"])
+    if chain is not None:
+        packet["chain"] = chain
     if view == "summary":
         return _summarize_packet(packet)
     dependencies["stale_base"] = contracts.dependency_freshness(conn, config, row, dependencies)
@@ -285,6 +288,13 @@ def _summarize_packet(packet: dict[str, Any]) -> dict[str, Any]:
         projected["device_access"] = packet["device_access"]
     if "latest_review" in packet and packet["latest_review"] is not None:
         projected["latest_review"] = packet["latest_review"]
+    if "chain" in packet:
+        chain = dict(packet["chain"])
+        previous = chain.get("previous")
+        if isinstance(previous, dict):
+            chain["previous"] = {key: previous[key] for key in ("task_id", "commit", "summary") if key in previous}
+        projected["base_commit"] = packet["base_commit"]
+        projected["chain"] = chain
     return projected
 
 
@@ -408,6 +418,7 @@ def executor_task_row(
             params.append(session)
         current = conn.execute(
             "SELECT * FROM tasks WHERE assignee=? AND status IN ('in_progress','blocked','review') "
+            "AND (status!='review' OR task_id NOT IN (SELECT task_id FROM task_chain_steps)) "
             + session_filter +
             "ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 ELSE 2 END,"
             "priority,created_at,task_id",
@@ -426,15 +437,17 @@ def executor_task_row(
                 })
 
     for row, state in contracts.ready_task_candidates(conn, agent):
-        if state["satisfied"]:
+        issue = contracts.claim_dependency_issue(conn, config, row, state)
+        if issue is None:
             return row, excluded
         if len(excluded) < 10:
+            code, items = issue
             excluded.append({
                 "task_id": row["task_id"],
                 "session": row["claim_session"],
                 "status": row["status"],
-                "reason": "dependencies_unmet",
-                "dependencies": state["unmet"],
+                "reason": "dependencies_unmet" if code == "dependency.unmet" else code,
+                "dependencies": items,
             })
     return None, excluded
 
@@ -500,9 +513,11 @@ def do_context(
     if reviewer:
         queue_rows = conn.execute(
             "SELECT * FROM tasks WHERE status IN ('blocked','review') "
+            "AND (status!='review' OR task_id NOT IN (SELECT task_id FROM task_chain_steps)) "
             "ORDER BY priority,created_at,task_id LIMIT 25"
         ).fetchall()
         payload["review_queue"] = [review_queue_entry(queue_row, agent) for queue_row in queue_rows]
+        payload["chain_review_queue"] = chains.review_queue(conn)
     if role_mode == "hybrid":
         payload["self_review"] = {"policy": self_review_policy(config, agent), "capable": True}
     if executor:
@@ -521,7 +536,15 @@ def do_next(
     available: bool = False,
 ) -> dict[str, Any]:
     contracts.identity(config, agent, device, "next")
-    row, excluded = executor_task_row(conn, config, agent, session, available)
+    active = len(contracts.active_task_ids(conn, agent))
+    limit = task_limit(config, agent)
+    policy = session_policy(config)
+    blocked_reason = None
+    if available and policy == "required" and not session:
+        blocked_reason = "task.session"
+    elif available and active >= limit:
+        blocked_reason = "task.capacity"
+    row, excluded = (None, []) if blocked_reason else executor_task_row(conn, config, agent, session, available)
     packet = task_packet(conn, row, config, session) if row else None
     if packet and row is not None:
         packet["device_access"] = (
@@ -531,13 +554,15 @@ def do_next(
         )
     payload: dict[str, Any] = {
         "task": packet,
-        "concurrency": {"active": len(contracts.active_task_ids(conn, agent)), "limit": task_limit(config, agent)},
+        "concurrency": {"active": active, "limit": limit},
         "session": session,
-        "session_policy": session_policy(config),
+        "session_policy": policy,
         "excluded": excluded,
         "warnings": [],
     }
-    if session_policy(config) == "required" and not session:
+    if blocked_reason:
+        payload["blocked_reason"] = blocked_reason
+    if policy == "required" and not session:
         payload["session_required"] = True
     return payload
 

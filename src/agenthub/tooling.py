@@ -130,10 +130,11 @@ def _role_md(role: str, agent_id: str) -> str:
         return "\n".join([
             f"# Decider Instructions ({agent_id})",
             "",
-            "1. Start with `context` to inspect `focus`, `review_queue`, and recent `decisions`.",
+            "1. Start with `context` to inspect `focus`, `review_queue`, `chain_review_queue` and recent `decisions`.",
             "2. Record strategic choices via `decision`, then validate contracts via `post --dry-run` before `post`.",
             "3. Inspect `review`/`blocked` tasks with `show` before running `review --action approve|rework`.",
             "4. After verified integration on the target branch, run `close`.",
+            "5. Use `chain post` for ordered work, `chain show` and `chain review` for the final review, then `chain close` after Git integration.",
             "",
         ])
     return "\n".join([
@@ -143,6 +144,8 @@ def _role_md(role: str, agent_id: str) -> str:
         "2. Claim work with `claim` and work only inside the returned `worktree_path`.",
         "3. Save `checkpoint` regularly; refresh long runs with `heartbeat`.",
         "4. Commit clean changes and submit evidence with `submit` (`completed` or `blocked`).",
+        "5. If `submit` assigns you the next chain step, claim it in the current window. Use `next --available --wait 60` to wait for ready work.",
+        "6. To move the current task to a new window, record a checkpoint and use `handoff --to-device ... --to-session ...`.",
         "",
     ])
 
@@ -456,12 +459,12 @@ def do_doctor(
                     checks.append(_check("state.database", "fail", f"SQLite quick_check failed: {quick}", remediation="Restore from a verified backup"))
                 elif version == SCHEMA_VERSION:
                     checks.append(_check("state.database", "pass", f"SQLite Schema {version}, quick_check=ok"))
-                elif version == 4:
+                elif version in (4, 5):
                     checks.append(
                         _check(
                             "state.database",
                             "warn",
-                            f"SQLite Schema 4 awaiting migration to Schema {SCHEMA_VERSION}",
+                            f"SQLite Schema {version} awaiting migration to Schema {SCHEMA_VERSION}",
                             remediation="Back up SQLite state before running the first write command",
                         )
                     )
