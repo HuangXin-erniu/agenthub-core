@@ -29,6 +29,7 @@ class ContractTests(HubFixture):
         self.assertEqual(contract["chain_id"], "")
 
     def test_post_dry_run_reuses_checks_and_leaves_state_unchanged(self):
+        self.configure(max_active_tasks_per_executor=2)
         self.state = self.root / "state # test.db"
         self.decide()
         self.post(self.packet("T-1"))
@@ -57,7 +58,9 @@ class ContractTests(HubFixture):
         args = ("--device", "client_primary", "post", "admin_agent", "--spec", json.dumps(candidate))
         self.assertEqual(self.call(*args, "--dry-run")["warnings"], [])
         self.post(self.packet("T-4", allowed_paths=["src/**"], allow_path_overlap=False))
-        self.assertEqual(self.call_error(*args).code, "path.overlap")
+        self.assertEqual(self.call(*args)["status"], "ready")
+        self.claim("T-4")
+        self.assertEqual(self.call_error("--device", "authority", "claim", "worker_a", "T-3").code, "path.overlap")
 
     def test_post_dry_run_rejects_the_same_conflicts_as_post(self):
         config = self.config_value()
@@ -71,7 +74,6 @@ class ContractTests(HubFixture):
         for changes, code in (
             ({"depends_on": ["TASK-999"]}, "dependency.unmet"),
             ({"id": "TASK-003"}, "contract.invalid"),
-            ({}, "path.overlap"),
         ):
             with self.subTest(changes=changes):
                 args = ("--device", "client_primary", "post", "admin_agent",
@@ -249,17 +251,17 @@ class ContractTests(HubFixture):
         self.assertEqual(raised.exception.code, "dependency.unmet")
 
     def test_literal_paths_only_overlap_globs_that_match_them(self):
+        self.configure(max_active_tasks_per_executor=2)
         self.decide()
         self.post(self.packet("T-1", allowed_paths=["docs/index.md"], allow_path_overlap=False))
         self.post(self.packet("T-2", allowed_paths=["docs/release-*.md"], allow_path_overlap=False))
         self.post(self.packet("T-3", allowed_paths=["docs/guide.md"], allow_path_overlap=False))
-        result = self.call_error(
-            "--device", "client_primary", "post", "admin_agent", "--spec",
-            json.dumps(self.packet("T-4", allowed_paths=["docs/release-notes.md"], allow_path_overlap=False)),
-        )
-        self.assertEqual(result.code, "path.overlap")
+        self.post(self.packet("T-4", allowed_paths=["docs/release-notes.md"], allow_path_overlap=False))
+        self.claim("T-2")
+        self.assertEqual(self.call_error("--device", "authority", "claim", "worker_a", "T-4").code, "path.overlap")
 
-    def test_path_overlap_is_rejected_and_can_be_acknowledged(self):
+    def test_path_overlap_is_queued_and_can_be_acknowledged_by_legacy_contract(self):
+        self.configure(max_active_tasks_per_executor=2)
         self.decide()
         self.post(self.packet("T-1", allowed_paths=["src/**"], allow_path_overlap=False))
         serial = self.post(self.packet("T-2", allowed_paths=["src/a.py"], allow_path_overlap=False,
@@ -268,9 +270,9 @@ class ContractTests(HubFixture):
         serial = self.post(self.packet("T-3", allowed_paths=["src/b.py"], allow_path_overlap=False,
                                        depends_on=["T-2"]))
         self.assertEqual(serial["warnings"], [])
-        with self.assertRaises(hub.HubError) as raised:
-            self.post(self.packet("T-4", allowed_paths=["src/a.py"], allow_path_overlap=False))
-        self.assertEqual(raised.exception.code, "path.overlap")
+        self.assertEqual(self.post(self.packet("T-4", allowed_paths=["src/a.py"], allow_path_overlap=False))["status"], "ready")
+        self.claim("T-1")
+        self.assertEqual(self.call_error("--device", "authority", "claim", "worker_a", "T-4").code, "path.overlap")
         ack = self.post(self.packet("T-5", allowed_paths=["src/a.py"], allow_path_overlap=True))
         self.assertEqual(ack["warnings"][0]["code"], "path.overlap.ack")
 
@@ -309,7 +311,7 @@ class ContractTests(HubFixture):
         self.assertIn("approved_submission_id", columns)
         for removed in ("result_json", "objective", "scope_json", "gates_json", "depends_on_json"):
             self.assertNotIn(removed, columns)
-        self.assertEqual(metadata["schema_version"], "6")
+        self.assertEqual(metadata["schema_version"], "7")
         self.assertEqual(metadata["agenthub_version"], hub.VERSION)
 
     def test_status_filters_by_decision_and_rejects_unknown_keys(self):

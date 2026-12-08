@@ -1,70 +1,52 @@
 # AgentHub Core
 
-AgentHub Core 帮助工程团队在 Git 仓库中协调多个 AI Agent。为每个任务划定修改范围、分配专属 Git 工作树，并从获批变更追溯到发起任务的决策。
+AgentHub Core 让 AI Agent 在 Git 仓库中更快开工。任务只需说明目标和验收条件，每个窗口都能领取自己的工作树。独立改动可以并行，有先后依赖的工作可以按任务链接力。
 
-[快速开始](#快速开始) · [English](README.md)
+[快速开始](#快速开始) · [English](README.md) · [发布版本](https://github.com/HuangXin-erniu/agenthub-core/releases)
+
+- **从任务简报直接开工。** 用 `post` 发任务、`start` 领取、`submit` 交付。AgentHub 记录工作基准，从 Git 读取最终提交。
+- **同一 Agent 的多个窗口各做各的。** 每项任务有独立工作树。修改范围重叠时自动排队，其他任务继续推进。
+- **完整结果就绪后再复核。** 任务链把每步通过检查的提交交给下一步，完成后统一复核。AgentHub 验证 Git 集成，并保留执行记录。
 
 ## 安装
 
-AgentHub Core 需要 Python 3.10 或更高版本，以及支持工作树的 Git。远程客户端还需要 OpenSSH。运行时只依赖 Python 标准库。
+从[最新版本](https://github.com/HuangXin-erniu/agenthub-core/releases/latest)下载 `.whl`，使用 `uv tool install "<wheel 路径>"` 安装，或在虚拟环境中运行 `python -m pip install "<wheel 路径>"`。执行 `agenthub --version` 检查安装。
 
-从[最新版本](https://github.com/HuangXin-erniu/agenthub-core/releases/latest)下载 `agenthub_core-…-py3-none-any.whl`，将下方命令中的占位文本替换为下载文件的路径。
-
-### 使用 uv
-
-```sh
-uv tool install "<downloaded wheel path>"
-agenthub --version
-```
-
-### 使用 pip
-
-在已激活的虚拟环境中运行以下命令。
-
-```sh
-python -m pip install "<downloaded wheel path>"
-agenthub --version
-```
-
-可在源码检出目录直接运行 `python agent_hub.py --version`。如需使用 `python -m agenthub`，先用 `python -m pip install -e .` 将源码安装到当前环境。
+运行端使用 Python 3.10+、Git 工作树和 Python 标准库中的 SQLite。可以在本机执行，也可以让已登记的客户端通过 SSH 连接同一台权威主机。
 
 ## 快速开始
 
-在新的空目录中，用 PowerShell 或 POSIX shell 运行以下命令。命令会创建示例仓库、生成本地注册配置，并打开决策者工作台。示例中的 Git 身份仅用于初始提交。
+创建一个用于演练的 Git 仓库和项目注册。
 
 ```sh
 git init -b main demo-repo
 git -C demo-repo -c user.name="AgentHub Demo" -c user.email=agenthub@example.invalid commit --allow-empty -m "Initialize demo"
 agenthub init-project demo --dir ./demo-registration --mode local --repo ./demo-repo --worktree-root ./demo-worktrees
-agenthub --config ./demo-registration/project.json --device local doctor
-agenthub --config ./demo-registration/project.json --device local context decider
 ```
 
-确认 `doctor` 返回 `data.ok: true`，且 `context` 显示项目 `demo` 和空的工作台。接着按[任务演练](docs/QUICKSTART.md)体验一项变更从决策到 Git 集成验证的完整流程。
+发布两项独立任务。生成的启动脚本已经配置好项目和设备。Windows 使用 `demo-registration\agenthub-local.cmd`。
 
-## 协作流程
+```sh
+./demo-registration/agenthub-local.sh post --goal "撰写项目概览" --acceptance "README 说明项目用途" --path README.md
+./demo-registration/agenthub-local.sh post --goal "补充第一条使用命令" --acceptance "快速开始文档包含可运行的命令" --path docs/usage.md
+```
 
-1. **定义任务。** 决策者记录决策并发布任务合同，明确执行者、基准提交、允许修改的路径和验收标准。
-2. **执行与交接。** 执行者认领任务，在专属 Git 工作树中执行。用 checkpoint 保存进度，交接后可在另一台设备上续接。执行者提交 Git commit 和执行证据，或记录阻塞项。
-3. **复核与关单。** 复核者对照合同检查结果，批准提交或要求返工。团队按项目的 Git 流程集成获批变更后，由管理员凭 Git 证据关单。审计日志将结果与原始决策关联起来。
+在同一目录打开两个窗口，各运行一条命令。两个窗口使用项目默认的同一个执行 Agent，分别收到不同的任务、`work` 句柄和工作树。
 
-每个项目由一台权威主机管理 Git 仓库、工作树和 SQLite 状态。可以在本机运行 CLI，也可以通过 SSH 连接权威端。有关工作流角色和主机访问权限的说明见[信任边界](docs/SPEC.md#1-scope-and-trust-boundary)。
+```sh
+# 窗口 A
+./demo-registration/agenthub-local.sh --session docs-a start
+# 窗口 B
+./demo-registration/agenthub-local.sh --session docs-b start
+```
 
-长任务可以一次发布为有序任务链。每步通过检查后，下一位执行者接收这一提交和证据。最后一步完成后，团队统一复核和集成。[有序任务链](docs/SPEC.md#51-ordered-task-chains)
+在分配的工作树中完成并提交改动后，用 `submit --work <句柄>` 交付。[完整演练](docs/QUICKSTART.md)包含单任务与任务链的复核、集成和关单步骤。
 
 ## 文档
 
-- [完成任务演练](docs/QUICKSTART.md)，体验单任务和有序任务链的完整流程。
-- [注册项目](docs/PROJECT_REGISTRATION.md)，配置 Agent、设备、路径以及本地或远程权威端。
-- [阅读核心规范](docs/SPEC.md)，了解合同、CLI 行为、角色、任务状态和部署。
-- [查阅变更日志](CHANGELOG.md)了解版本变化，维护者可参考[发布流程](RELEASING.md)。
+- [注册项目](docs/PROJECT_REGISTRATION.md)，配置本机或 SSH 权威端。
+- [阅读核心规范](docs/SPEC.md)，了解修改范围、权限与 CLI。
+- [迁移旧命令](docs/PROJECT_REGISTRATION.md#upgrading-a-registration)，升级细节见[变更日志](CHANGELOG.md)。
+- [贡献指南](CONTRIBUTING.md) · [问题反馈](https://github.com/HuangXin-erniu/agenthub-core/issues/new/choose) · [安全报告](SECURITY.md#reporting)
 
-## 求助与贡献
-
-- 通过[问题反馈表单](https://github.com/HuangXin-erniu/agenthub-core/issues/new/choose)报告缺陷或提出功能建议。
-- 按[安全报告政策](SECURITY.md#reporting)提交安全问题。
-- 按[贡献指南](CONTRIBUTING.md)和[仓库工作规则](AGENTS.md)准备变更。
-
-[![main 分支的 CI 状态](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml?query=branch%3Amain) · [MIT 许可证](LICENSE)
-
-项目维护者 **[黄信（Xin Huang）](https://github.com/HuangXin-erniu)**。感谢[项目贡献者](https://github.com/HuangXin-erniu/agenthub-core/graphs/contributors)。
+[![main 分支 CI 状态](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HuangXin-erniu/agenthub-core/actions/workflows/ci.yml?query=branch%3Amain) · [MIT 许可证](LICENSE) · 维护者 [黄信](https://github.com/HuangXin-erniu)

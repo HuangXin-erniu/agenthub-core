@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, cast
 
-from . import chains, contracts, db, git_ops, queries
+from . import chains, contracts, db, git_ops, queries, scheduling
 from .config import self_review_policy, session_policy, task_limit
 from .constants import TERMINAL_STATUSES
 from .errors import HubError
@@ -24,12 +24,12 @@ def do_post(
     contracts.identity(config, agent, device, "post")
     spec = contracts.validate_task_contract(config, raw)
     if dry_run:
-        acknowledgements = contracts.check_task_constraints(conn, config, spec)
+        acknowledgements = contracts.check_task_constraints(conn, config, spec, queued=True)
         result: dict[str, Any] = {"id": spec["id"], "dry_run": True}
     else:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            acknowledgements = contracts.insert_task(conn, config, agent, spec, db.now())
+            acknowledgements = contracts.insert_task(conn, config, agent, spec, db.now(), queued=True)
             detail: dict[str, Any] = {
                 key: spec[key] for key in ("title", "priority", "assignee", "decision_key", "base_commit")
             }
@@ -61,6 +61,8 @@ def claim_task(
     lease_minutes: int | None,
     *,
     dependencies_checked: bool = False,
+    scope_checked: bool = False,
+    view: str = "full",
 ) -> dict[str, Any]:
     task_id = str(row["task_id"])
     if row["assignee"] != agent:
@@ -72,6 +74,10 @@ def claim_task(
         raise HubError("task.state", tr("err.task.not_claimable", task_id=task_id, status=row["status"]))
     if session_policy(config) == "required" and not session:
         raise HubError("task.session", tr("err.task.session_claim_required"))
+    if session and conn.execute(
+        "SELECT 1 FROM tasks WHERE claimed_by=? AND claim_session=? AND status='in_progress'", (agent, session)
+    ).fetchone():
+        raise HubError("task.session", tr("err.work.window_busy"))
     if not dependencies_checked:
         dependencies = contracts.dependency_state(conn, row)
         issue = contracts.claim_dependency_issue(conn, config, row, dependencies)
@@ -86,7 +92,25 @@ def claim_task(
             )
     seconds = contracts.lease_seconds_argument(lease_minutes)
     contracts.ensure_capacity(conn, config, agent)
-    git_ops.ensure_worktree(config, row, check_base=db.chain_step(conn, task_id) is not None)
+    if not scope_checked:
+        owner = scheduling.planning_owner(db.dispatch_row(conn, task_id))
+        if owner is not None and owner != (session, device):
+            raise HubError("task.session", tr("err.work.window_busy"))
+        if scheduling.paths_for_task(conn, row) is None:
+            raise HubError("task.state", tr("err.work.needs_scope"))
+        conflicts = scheduling.path_conflicts(conn, row, legacy=True)
+        if conflicts:
+            raise HubError("path.overlap", tr("err.work.overlap"), {"conflicts": conflicts})
+    step = db.chain_step(conn, task_id)
+    if step is not None:
+        scheduling.reserve_chain_paths(conn, step)
+    row = scheduling.refresh_start_base(conn, config, row)
+    dispatch = db.dispatch_row(conn, task_id)
+    git_ops.ensure_worktree(config, row, check_base=step is not None or dispatch is not None)
+    conn.execute(
+        "UPDATE task_dispatch SET work_id=NULL,planning_session=NULL,planning_device=NULL,planning_until=NULL "
+        "WHERE task_id=?", (task_id,),
+    )
     stamp = db.now()
     conn.execute(
         "UPDATE tasks SET status='in_progress',claimed_by=?,active_device=?,claim_session=?,"
@@ -108,7 +132,7 @@ def claim_task(
             "generation": updated["claim_generation"],
         },
     )
-    return queries.task_packet(conn, updated, config, session)
+    return queries.task_packet(conn, updated, config, session, view=view)
 
 
 def do_claim(
@@ -136,6 +160,18 @@ def do_claim(
                         "task_id": row["task_id"],
                         "reason": "dependencies_unmet" if code == "dependency.unmet" else code,
                         "dependencies": items,
+                    })
+                    continue
+                owner = scheduling.planning_owner(db.dispatch_row(conn, row["task_id"]))
+                if owner is not None and owner != (session, device):
+                    skipped.append({"task_id": row["task_id"], "reason": "planning.owned"})
+                    continue
+                scope = scheduling.paths_for_task(conn, row)
+                conflicts = scheduling.path_conflicts(conn, row, scope=scope, legacy=True) if scope is not None else []
+                if scope is None or conflicts:
+                    skipped.append({
+                        "task_id": row["task_id"], "reason": "needs_scope" if scope is None else "path.overlap",
+                        "conflicts": conflicts,
                     })
                     continue
                 packet = claim_task(conn, config, agent, device, row, session, lease_minutes, dependencies_checked=True)
@@ -247,6 +283,9 @@ def do_handoff(
     note: str,
     session: str | None,
     to_session: str | None = None,
+    *,
+    progress: dict[str, Any] | None = None,
+    replacement_work: str | None = None,
 ) -> dict[str, Any]:
     info = contracts.identity(config, agent, device, "handoff")
     if not note.strip():
@@ -278,6 +317,15 @@ def do_handoff(
                     tr("err.task.state_handoff_device", active_device=row["active_device"]),
                 )
             contracts.require_session(config, row, session, "handoff")
+        if new_session and conn.execute(
+            "SELECT 1 FROM tasks WHERE claimed_by=? AND claim_session=? AND status='in_progress' AND task_id<>?",
+            (executor, new_session, task_id),
+        ).fetchone():
+            raise HubError("task.session", tr("err.work.window_busy"))
+        if progress is not None:
+            if forced:
+                raise HubError("identity.permission", tr("err.identity.handoff_owner"))
+            _save_checkpoint(conn, row, agent, device, *contracts.validate_checkpoint_fields(progress))
         checkpoint = fresh_checkpoint_event(conn, task_id, executor, row["active_device"] or "")
         if not forced and checkpoint is None:
             raise HubError(
@@ -293,6 +341,7 @@ def do_handoff(
         stamp = db.now()
         next_session = new_session or row["claim_session"]
         db.touch_claim(conn, task_id, stamp, active_device=to_device, claim_session=next_session)
+        conn.execute("UPDATE task_dispatch SET work_id=? WHERE task_id=?", (replacement_work, task_id))
         db.record(
             conn,
             agent,
@@ -322,6 +371,25 @@ def do_handoff(
     }
 
 
+def _save_checkpoint(
+    conn: sqlite3.Connection, row: sqlite3.Row, agent: str, device: str,
+    summary: str, next_step: str, evidence: list[str],
+) -> int:
+    task_id = row["task_id"]
+    stamp = db.now()
+    cursor = conn.execute(
+        "INSERT INTO checkpoints(task_id,agent_id,device,summary,next_step,evidence_json,generation,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (task_id, agent, device, summary, next_step, db.json_dump(evidence), row["claim_generation"], stamp),
+    )
+    db.touch_claim(conn, task_id, stamp)
+    db.record(conn, agent, device, "task.checkpoint", task_id, {
+        "summary": summary, "next_step": next_step, "generation": row["claim_generation"],
+    })
+    assert cursor.lastrowid is not None
+    return int(cursor.lastrowid)
+
+
 def do_checkpoint(
     conn: sqlite3.Connection,
     config: dict[str, Any],
@@ -346,24 +414,8 @@ def do_checkpoint(
                 hint=tr("hint.handoff_first", active_device=row["active_device"], device=device),
             )
         contracts.require_session(config, row, session, "checkpoint")
-        stamp = db.now()
-        cursor = conn.execute(
-            "INSERT INTO checkpoints(task_id,agent_id,device,summary,next_step,evidence_json,generation,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (task_id, agent, device, summary, next_step, db.json_dump(evidence), row["claim_generation"], stamp),
-        )
-        db.touch_claim(conn, task_id, stamp)
-        db.record(
-            conn,
-            agent,
-            device,
-            "task.checkpoint",
-            task_id,
-            {"summary": summary, "next_step": next_step, "generation": row["claim_generation"]},
-        )
+        checkpoint_id = _save_checkpoint(conn, row, agent, device, summary, next_step, evidence)
         conn.commit()
-        assert cursor.lastrowid is not None
-        checkpoint_id = int(cursor.lastrowid)
     except Exception:
         conn.rollback()
         raise
@@ -441,12 +493,12 @@ def do_submit(
     agent: str,
     device: str,
     task_id: str,
-    raw: str,
+    raw: str | dict[str, Any],
     session: str | None,
 ) -> dict[str, Any]:
     contracts.identity(config, agent, device, "submit")
-    result = contracts.read_json_argument(raw, "submission_result")
-    outcome, commit = contracts.validate_submission_fields(result)
+    result = contracts.read_json_argument(raw, "submission_result") if isinstance(raw, str) else dict(raw)
+    outcome, commit = contracts.validate_submission_fields(result, compact=isinstance(raw, dict))
     target = "review" if outcome == "completed" else "blocked"
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -483,7 +535,7 @@ def do_submit(
         if outcome == "completed":
             worktree = str(git_ops.verify_task_worktree(config, row))
             head = git_ops.git(config, "rev-parse", "HEAD", cwd=worktree)
-            observed_commit = git_ops.git(config, "rev-parse", "--verify", f"{commit}^{{commit}}", cwd=worktree)
+            observed_commit = git_ops.git(config, "rev-parse", "--verify", f"{commit}^{{commit}}", cwd=worktree) if commit else head
             if head != observed_commit:
                 raise HubError("git.error", tr("err.git.submit_head", commit=commit, head=head))
             commit = observed_commit
@@ -494,7 +546,9 @@ def do_submit(
             if not git_ops.git_ok(config, "merge-base", "--is-ancestor", row["base_commit"], commit, cwd=worktree):
                 raise HubError("git.error", tr("err.git.submit_ancestor"))
             changed = git_ops.changed_paths(config, str(row["base_commit"]), commit, worktree)
-            allowed = contract.get("allowed_paths", [])
+            allowed = scheduling.paths_for_task(conn, row, contract)
+            if allowed is None:
+                raise HubError("task.state", tr("err.work.needs_scope"))
             forbidden = contract.get("forbidden_paths", [])
             outside = [path for path in changed if not any(git_ops.path_matches(path, pattern) for pattern in allowed)]
             denied = [path for path in changed if any(git_ops.path_matches(path, pattern) for pattern in forbidden)]
@@ -549,6 +603,7 @@ def do_review(
     task_id: str,
     action: str,
     note: str,
+    expected_submission: int | None = None,
 ) -> dict[str, Any]:
     contracts.identity(config, agent, device, "review")
     if not note.strip():
@@ -559,10 +614,14 @@ def do_review(
         step = db.chain_step(conn, task_id)
         if step is not None and (action != "rework" or row["status"] != "blocked"):
             chains.require_single_task(conn, task_id, "review")
+        submission = queries.latest_submission(conn, task_id)
+        if expected_submission is not None and (
+            submission is None or submission["submission_id"] != expected_submission
+        ):
+            raise HubError("task.state", tr("err.work.review_stale", task_id=task_id))
         if action == "approve":
             if row["status"] != "review":
                 raise HubError("task.state", tr("err.task.state_approve"))
-            submission = queries.latest_submission(conn, task_id)
             if not submission:
                 raise HubError("task.state", tr("err.task.state_approve_no_submission"))
             submitted = queries.submission_result(submission) or {}
@@ -619,8 +678,8 @@ def do_close(
     agent: str,
     device: str,
     task_id: str,
-    merge_commit: str,
-    target_branch: str,
+    merge_commit: str | None,
+    target_branch: str | None,
     note: str,
     merge_strategy: str = "ancestor",
     allow_diverged: bool = False,
@@ -640,8 +699,13 @@ def do_close(
         git_ops.validate_revision(task_commit, "result.commit")
         if not note.strip():
             raise HubError("input.invalid", tr("err.input.empty_close_note"))
+        dispatch = db.dispatch_row(conn, task_id)
+        pinned_target = dispatch["target_branch"] if dispatch is not None else None
+        if pinned_target and target_branch and target_branch != pinned_target:
+            raise HubError("input.invalid", tr("err.work.close_target", branch=pinned_target))
+        target_branch = scheduling.target_branch(config, pinned_target or target_branch)
+        merge_commit = merge_commit or scheduling.branch_head(config, target_branch)
         git_ops.validate_revision(merge_commit, "merge_commit")
-        git_ops.validate_branch_name(target_branch, "target_branch")
         merge_info = git_ops.verify_merge_strategy(
             config,
             str(row["base_commit"]),
@@ -898,7 +962,7 @@ def do_supersede(
                 tr("err.task.state_already_superseded", task_id=task_id, superseded_by=old_row["superseded_by"]),
             )
         stamp = db.now()
-        acknowledgements = contracts.insert_task(conn, config, agent, spec, stamp, supersedes=task_id)
+        acknowledgements = contracts.insert_task(conn, config, agent, spec, stamp, supersedes=task_id, queued=True)
         detail: dict[str, Any] = {"new_task": new_id, "reason": reason.strip()}
         if acknowledgements:
             detail["path_overlap_ack"] = acknowledgements
@@ -957,18 +1021,7 @@ def do_decision(
     stamp = db.now()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.execute(
-            "INSERT INTO decisions(decision_key,summary,rationale,decided_by,device,updated_at) VALUES(?,?,?,?,?,?) "
-            "ON CONFLICT(decision_key) DO UPDATE SET summary=excluded.summary,rationale=excluded.rationale,"
-            "decided_by=excluded.decided_by,device=excluded.device,updated_at=excluded.updated_at",
-            (key, summary, rationale, agent, device, stamp),
-        )
-        conn.execute(
-            "INSERT INTO decision_revisions(decision_key,summary,rationale,decided_by,device,created_at) "
-            "VALUES(?,?,?,?,?,?)",
-            (key, summary, rationale, agent, device, stamp),
-        )
-        db.record(conn, agent, device, "decision.set", key, {"summary": summary})
+        db.save_decision(conn, agent, device, key, summary, rationale, stamp)
         conn.commit()
     except Exception:
         conn.rollback()

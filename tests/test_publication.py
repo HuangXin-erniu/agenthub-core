@@ -246,7 +246,7 @@ class WheelTests(HubFixture):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout
 
-        for previous_version in ("2.4.6", "2.5.0", "2.5.1", "2.5.2"):
+        for previous_version in ("2.4.6", "2.5.0", "2.5.1", "2.5.2", "2.5.5"):
             with self.subTest(previous=previous_version):
                 previous_source = self.root / f"source-{previous_version}"
                 archive_data = release.git(ROOT, "archive", "--format=zip", f"v{previous_version}")
@@ -273,14 +273,15 @@ class WheelTests(HubFixture):
                 run(*install, "--upgrade", str(wheel))
                 self.assertEqual(run(str(agenthub), "--version").strip(), f"AgentHub {hub.VERSION}")
                 self.assertEqual(run(str(python), "-m", "agenthub", "--version").strip(), f"AgentHub {hub.VERSION}")
-                self.assertIn("review", run(str(agenthub), "chain", "--help"))
+                self.assertIn("start", run(str(agenthub), "--help"))
                 self.assertEqual(len(json.loads(run(str(agenthub), "schema", "list"))["data"]["schemas"]), 5)
                 self.assertEqual(self.config.read_bytes(), config_before)
                 self.assertEqual(state.read_bytes(), before)
                 data = json.loads(run(*cli, "context", "admin_agent"))["data"]
                 self.assertEqual(data["project"], "test")
                 self.assertEqual(data["decisions"][0]["decision_key"], "upgrade")
-                self.assertEqual((data["migration"]["from"], data["migration"]["to"]), (5, 6))
+                self.assertEqual((data["migration"]["from"], data["migration"]["to"]),
+                                 (6 if previous_version == "2.5.5" else 5, 7))
                 status = json.loads(run(*cli, "status", "admin_agent"))["data"]
                 self.assertEqual(status["version"], hub.VERSION)
 

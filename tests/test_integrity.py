@@ -185,12 +185,12 @@ class IntegrityTests(HubFixture):
 
     @unittest.skipUnless(os.name == "nt", "Windows case folding")
     def test_literal_path_overlap_uses_windows_submission_rules(self):
+        self.configure(max_active_tasks_per_executor=2)
         self.decide()
         self.post(self.packet("T-1", allowed_paths=["Docs/readme.md"], allow_path_overlap=False))
-        error = self.call_error(
-            "--device", "client_primary", "post", "admin_agent", "--spec",
-            json.dumps(self.packet("T-2", allowed_paths=["docs/README.md"], allow_path_overlap=False)),
-        )
+        self.post(self.packet("T-2", allowed_paths=["docs/README.md"], allow_path_overlap=False))
+        self.claim("T-1")
+        error = self.call_error("--device", "authority", "claim", "worker_a", "T-2")
         self.assertEqual(error.code, "path.overlap")
 
     def test_remote_at_file_is_expanded_and_sent_once_through_stdin(self):

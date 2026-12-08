@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, cast
 
-from . import chains, contracts, db, git_ops
+from . import chains, contracts, db, git_ops, scheduling
 from .config import (
     agent_roles,
     has_executor_role,
@@ -195,6 +195,16 @@ def review_queue_entry(row: sqlite3.Row, agent: str) -> dict[str, Any]:
     }
 
 
+def _review_queue(conn: sqlite3.Connection, agent: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT t.*, (SELECT MAX(submission_id) FROM submissions s WHERE s.task_id=t.task_id) AS review_submission "
+        "FROM tasks t WHERE status IN ('blocked','review') "
+        "AND (status!='review' OR task_id NOT IN (SELECT task_id FROM task_chain_steps)) "
+        "ORDER BY priority,created_at,task_id LIMIT 25"
+    )
+    return [review_queue_entry(row, agent) | {"submission_id": row["review_submission"]} for row in rows]
+
+
 def task_packet(
     conn: sqlite3.Connection, row: sqlite3.Row, config: dict[str, Any], session: str | None = None,
     *, view: str = "full",
@@ -203,6 +213,8 @@ def task_packet(
     contract = contracts.task_contract(row)
     result = current_result(conn, row)
     dependencies = contracts.dependency_state(conn, row)
+    scope = scheduling.paths_for_task(conn, row, contract)
+    contract = contract | {"allowed_paths": scope or []}
     packet: dict[str, Any] = _task_summary(row, contract, result) | {
         "contract": contract,
         "worktree_path": row["worktree_path"],
@@ -391,13 +403,17 @@ def do_status(
         state = contracts.dependency_state(conn, row)
         summary["dependency"] = {"satisfied": state["satisfied"], "unmet": state["unmet"]}
         tasks.append(_summarize_task_summary(summary) if view == "summary" else summary)
-    return {
+    payload = {
         "project": config["project_id"],
         "version": VERSION,
         "repository": git_ops.repository_snapshot(config),
         "filter": {"assignee": target, "decision": decision},
         "tasks": tasks,
     }
+    if has_review_role(info):
+        payload["review_queue"] = _review_queue(conn, agent)
+        payload["chain_review_queue"] = chains.review_queue(conn)
+    return payload
 
 
 def executor_task_row(
@@ -439,7 +455,11 @@ def executor_task_row(
     for row, state in contracts.ready_task_candidates(conn, agent):
         issue = contracts.claim_dependency_issue(conn, config, row, state)
         if issue is None:
-            return row, excluded
+            scope = scheduling.paths_for_task(conn, row)
+            conflicts = scheduling.path_conflicts(conn, row, scope=scope, legacy=True) if scope is not None else []
+            if scope is not None and not conflicts:
+                return row, excluded
+            issue = ("needs_scope", []) if scope is None else ("path.overlap", conflicts)
         if len(excluded) < 10:
             code, items = issue
             excluded.append({
@@ -511,12 +531,7 @@ def do_context(
         "warnings": [],
     }
     if reviewer:
-        queue_rows = conn.execute(
-            "SELECT * FROM tasks WHERE status IN ('blocked','review') "
-            "AND (status!='review' OR task_id NOT IN (SELECT task_id FROM task_chain_steps)) "
-            "ORDER BY priority,created_at,task_id LIMIT 25"
-        ).fetchall()
-        payload["review_queue"] = [review_queue_entry(queue_row, agent) for queue_row in queue_rows]
+        payload["review_queue"] = _review_queue(conn, agent)
         payload["chain_review_queue"] = chains.review_queue(conn)
     if role_mode == "hybrid":
         payload["self_review"] = {"policy": self_review_policy(config, agent), "capable": True}
@@ -542,7 +557,7 @@ def do_next(
     blocked_reason = None
     if available and policy == "required" and not session:
         blocked_reason = "task.session"
-    elif available and active >= limit:
+    elif available and limit is not None and active >= limit:
         blocked_reason = "task.capacity"
     row, excluded = (None, []) if blocked_reason else executor_task_row(conn, config, agent, session, available)
     packet = task_packet(conn, row, config, session) if row else None

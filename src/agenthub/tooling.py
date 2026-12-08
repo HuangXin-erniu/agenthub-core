@@ -115,12 +115,8 @@ def _agents_md(project_id: str, mode: str) -> str:
         "",
         f"Mode: `{mode}` | Standard: `docs/SPEC.md`",
         "",
-        "## Rules",
-        "",
-        "- Keep task contracts compact, immutable, and strictly scoped via `allowed_paths`.",
-        "- Executors work exclusively inside the assigned task worktree.",
-        "- Save a `checkpoint` before `handoff` when changing devices.",
-        "- Never merge unapproved commits; `close` verifies integration before removing worktrees.",
+        "Select this project and your registered Agent once. Read the current task before opening other project docs.",
+        "Make changes in the assigned worktree and within its declared paths. Integrate approved submissions through the project's Git workflow.",
         "",
     ])
 
@@ -130,22 +126,17 @@ def _role_md(role: str, agent_id: str) -> str:
         return "\n".join([
             f"# Decider Instructions ({agent_id})",
             "",
-            "1. Start with `context` to inspect `focus`, `review_queue`, `chain_review_queue` and recent `decisions`.",
-            "2. Record strategic choices via `decision`, then validate contracts via `post --dry-run` before `post`.",
-            "3. Inspect `review`/`blocked` tasks with `show` before running `review --action approve|rework`.",
-            "4. After verified integration on the target branch, run `close`.",
-            "5. Use `chain post` for ordered work, `chain show` and `chain review` for the final review, then `chain close` after Git integration.",
+            "Publish with `post --goal ... --acceptance ...`. Use `chain post --brief @file` for ordered steps.",
+            "Use `status` to find work awaiting review and `show` or `chain show` to inspect evidence.",
+            "Review the displayed submission once. After Git integration, verify it with `close`.",
             "",
         ])
     return "\n".join([
         f"# Executor Instructions ({agent_id})",
         "",
-        "1. Start with `next` (or `next --available` when using `--session <window_id>`).",
-        "2. Claim work with `claim` and work only inside the returned `worktree_path`.",
-        "3. Save `checkpoint` regularly; refresh long runs with `heartbeat`.",
-        "4. Commit clean changes and submit evidence with `submit` (`completed` or `blocked`).",
-        "5. If `submit` assigns you the next chain step, claim it in the current window. Use `next --available --wait 60` to wait for ready work.",
-        "6. To move the current task to a new window, record a checkpoint and use `handoff --to-device ... --to-session ...`.",
+        "Run `start`, retain its work handle, and follow the returned action. Declare paths before editing when asked.",
+        "Use the assigned worktree. Commit checked changes and run `submit --work ID`. Report blockers with `--blocked`.",
+        "Use `start --work ID` to resume, or `handoff --work ID` with progress when transferring a task.",
         "",
     ])
 
@@ -203,7 +194,7 @@ def do_init_project(
             "execution": {
                 "repository": str(repo_path),
                 "worktree_root": str(wt_path),
-                "max_active_tasks_per_executor": 1,
+                "default_executor": "executor",
                 "max_contract_bytes": 16384,
                 "session_policy": "optional",
             },
@@ -268,7 +259,7 @@ def do_init_project(
             "execution": {
                 "repository": str(authority_root),
                 "worktree_root": str(authority_worktrees),
-                "max_active_tasks_per_executor": 1,
+                "default_executor": "executor",
                 "max_contract_bytes": 16384,
                 "session_policy": "optional",
             },
@@ -459,7 +450,7 @@ def do_doctor(
                     checks.append(_check("state.database", "fail", f"SQLite quick_check failed: {quick}", remediation="Restore from a verified backup"))
                 elif version == SCHEMA_VERSION:
                     checks.append(_check("state.database", "pass", f"SQLite Schema {version}, quick_check=ok"))
-                elif version in (4, 5):
+                elif version in (4, 5, 6):
                     checks.append(
                         _check(
                             "state.database",

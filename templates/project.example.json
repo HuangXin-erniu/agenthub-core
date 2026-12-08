@@ -52,7 +52,7 @@
     "repository": "<authority-project-root>",
     "worktree_root": "<authority-worktree-root>",
     "artifact_root": "<authority-artifact-root>",
-    "max_active_tasks_per_executor": 1,
+    "default_executor": "<executor_agent_id>",
     "max_contract_bytes": 16384,
     "session_policy": "optional"
   },
