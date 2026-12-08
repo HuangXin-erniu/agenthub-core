@@ -67,6 +67,8 @@ def render_text(command: str, data: dict[str, Any], *, lang: str | None = None) 
                 f"- [{task['status']}] {task['id']} {task['title']} (P{task['priority']})"
                 f"{chain}{deps}{blocked} -> {task.get('claimed_by') or tr('text.unclaimed', lang)}{ownership}"
             )
+        for chain_item in data.get("chain_review_queue", []):
+            lines.append(f"- [review] {chain_item['id']} {chain_item['title']} (#{chain_item['tail_submission_id']})")
         return "\n".join(lines)
     if command == "context":
         lines = [
@@ -93,6 +95,20 @@ def render_text(command: str, data: dict[str, Any], *, lang: str | None = None) 
             for item in data["decisions"]:
                 lines.append(f"- {item['decision_key']}: {item['summary']}")
         return "\n".join(lines)
+    if command == "start":
+        current = data.get("task")
+        if current:
+            location = current.get("worktree_path") or current.get("repository")
+            lines = [f"{current['id']} {current['goal']}", str(location)]
+            if data["status"] == "planning":
+                lines.append(tr("text.work.planning", lang))
+            return "\n".join(lines + [tr("text.work.next_action", lang) + " " + " ".join(data["next_action"])])
+        if data["status"] == "waiting":
+            return "\n".join(
+                [tr("text.work.waiting", lang)] +
+                [f"- {item['task_id']} {item['reason']}" for item in data.get("blocked", [])]
+            )
+        return tr("text.no_task", lang)
     if command in {"next", "claim"}:
         lines = [_task_text(data.get("task"), lang)]
         if data.get("concurrency"):
@@ -118,10 +134,13 @@ def render_text(command: str, data: dict[str, Any], *, lang: str | None = None) 
     if command == "release":
         return f"{tr('text.released', lang)} {data['task_id']} -> ready"
     if command == "handoff":
-        return (
+        handoff_text = (
             f"{tr('text.handed_off', lang)} {data['task_id']}: {data['from_device']} -> {data['to_device']} "
             f"session={data['session'] or '-'}"
         )
+        if data.get("work"):
+            handoff_text += f" work={data['work']}"
+        return handoff_text
     if command == "checkpoint":
         return f"{tr('text.checkpoint_saved', lang)} {data['task_id']} generation={data['generation']}"
     if command == "heartbeat":

@@ -59,8 +59,8 @@ Manual checklist (or customization after `init-project`):
 8. Declare every deployed file in `deployment.managed_files`, including README and
    role files. Pointing `"source": "../../agent_hub.py"` automatically expands and
    hash-verifies the `src/agenthub` package alongside the compatibility shim.
-9. Set `execution.max_active_tasks_per_executor` (default 1) and optionally
-   `agents.<id>.max_active_tasks`.
+9. Set `execution.default_executor` when several Agents execute tasks. Leave the
+   concurrency limit unset for unrestricted windows, or set a project or Agent limit.
 10. Run `agenthub --config projects/<project_id>/project.json --device <device> doctor`,
     `python scripts/audit_agenthub.py`, and tests, then deploy without resetting state.
 11. Run the authority-host smoke test before production tasks. It clones the
@@ -79,34 +79,47 @@ must not include them (`doctor` warns if any remain).
 
 ## Sessions, concurrency and long tasks
 
-`execution.session_policy` defaults to `optional`. Set it to `required` when several
-windows share one executor identity and a long task must not be disturbed. In that
-mode `claim` requires `--session <id>` (or `AGENTHUB_SESSION`), and an existing
-unbound claim must be bound once:
+`start` binds work to a session. Retain its work handle within the window or set
+`AGENTHUB_SESSION` once for that window. An existing unbound legacy claim can be
+bound with `heartbeat`:
 
 ```sh
 agenthub --session <window_id> heartbeat <executor> <task_id>
 ```
 
-Each task keeps its own worktree, branch and active device. `claim <agent>` without a
-task ID selects the next available task; `release` returns a stuck in-progress task to
-`ready` without deleting its worktree. Only `in_progress` tasks consume a slot.
+Each task keeps its own worktree, branch and active device. `start` selects the next
+available task. `release --work ID` returns a stuck in-progress task to `ready`
+while preserving the worktree. Only `in_progress` tasks consume a configured slot.
+Explicit limits already stored by a project continue to apply. Remove the
+project or Agent setting to use the unlimited default at that level.
 
-Use `next --available --wait 60` in an active window to wait for an assigned step. To
-transfer the current task to a new window, checkpoint first and specify both
-`handoff --to-device <device> --to-session <window_id>`. The device may stay the same.
+Use `start --wait 60` in an active window to wait for an assigned step. Transfer
+work using `handoff --work ID --to-device DEVICE --summary TEXT --next-step TEXT`.
+The destination can be another window on the same device.
 
 ## Upgrading a registration
 
 1. Back up the authority SQLite database in an SQLite-aware way.
 2. Install the runtime and update role instructions for the current command surface.
-3. The first state-opening command migrates SQLite Schema 5 to 6 after writing a
-   `v5` backup. Schema 4 goes through Schema 5 and also gets a `v4` backup.
+3. The first state-opening command adds dispatch state in Schema 7. Schema 5
+   first migrates to 6. Earlier migrations keep their corresponding backups.
 4. Remove obsolete optional keys and run `doctor` + audit + tests.
 5. Deploy with `scripts/deploy_project.py` (supports legacy `../../agent_hub.py` entries
    by expanding `src/agenthub` automatically), then run `--verify` and the authority
    smoke test. Deployment never touches state.
 
 To roll back, stop the authority, restore the backup matching the older runtime's
-schema, and start that runtime. Backups use the original database name followed by
-`.v4-<timestamp>.bak` or `.v5-<timestamp>.bak`.
+schema, and start that runtime. A Schema 6 backup is named `<state>.v6-<timestamp>.bak`.
+
+### Command migration
+
+The older entry points are outside the standard help. Use these replacements in
+Agent instructions and clients.
+
+| Previous | Current |
+| --- | --- |
+| `next`, `claim` | `start [TASK_ID]`; use `start --wait SECONDS` for queued work |
+| `context` | `status` for review queues, `start --work ID` for current work |
+| `submit AGENT TASK --result @file` | `submit --work ID`, with `--test`, `--gate` or `--result` as needed |
+| `checkpoint` followed by `handoff` | `handoff --work ID --to-device DEVICE --summary TEXT --next-step TEXT` |
+| `chain review`, `chain close` | `review --chain ID`, `close --chain ID` |

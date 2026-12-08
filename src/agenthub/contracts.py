@@ -106,9 +106,11 @@ def expand_at_files(argv: list[str], *, allow_files: bool = True) -> list[str]:
 
 def expand_command_files(argv: list[str], *, allow_files: bool = True) -> list[str]:
     command_length = 2 if argv[0] == "chain" else 1
-    option = JSON_OPTIONS.get(" ".join(argv[:command_length]))
+    command = " ".join(argv[:command_length])
+    option = JSON_OPTIONS.get(command)
     if option is None:
         return argv
+    options = (option, "--brief") if command == "chain post" else (option,)
     # The CLI has already validated abbreviations and option values. Like argparse,
     # take the last occurrence of the option before the positional delimiter.
     spans: list[tuple[int, int]] = []
@@ -117,10 +119,12 @@ def expand_command_files(argv: list[str], *, allow_files: bool = True) -> list[s
         if argument == "--":
             break
         flag, equals, value = argument.partition("=")
-        if len(flag) <= 2 or not flag.startswith("--") or not option.startswith(flag):
+        matching = [candidate for candidate in options if candidate.startswith(flag)]
+        if len(flag) <= 2 or not flag.startswith("--") or len(matching) != 1:
             continue
         end = index + (1 if equals else 2)
         if end <= len(argv):
+            option = matching[0]
             spans.append((index, end))
             raw = value if equals else argv[index + 1]
     if not spans:
@@ -195,7 +199,7 @@ def active_task_ids(conn: sqlite3.Connection, agent: str) -> list[str]:
 def ensure_capacity(conn: sqlite3.Connection, config: dict[str, Any], agent: str) -> None:
     limit = task_limit(config, agent)
     active = active_task_ids(conn, agent)
-    if len(active) >= limit:
+    if limit is not None and len(active) >= limit:
         raise HubError("task.capacity", tr("err.task.capacity", agent=agent, limit=limit))
 
 
@@ -245,7 +249,7 @@ def validate_checkpoint_fields(progress: dict[str, Any]) -> tuple[str, str, list
     return summary, next_step, evidence
 
 
-def validate_submission_fields(result: dict[str, Any]) -> tuple[str, str]:
+def validate_submission_fields(result: dict[str, Any], *, compact: bool = False) -> tuple[str, str]:
     outcome = required_text(result, "outcome")
     if outcome not in {"completed", "blocked"}:
         raise HubError("contract.invalid", tr("err.contract.outcome"))
@@ -256,10 +260,12 @@ def validate_submission_fields(result: dict[str, Any]) -> tuple[str, str]:
         raise HubError("contract.invalid", tr("err.contract.no_client_diff_stats"))
     commit = ""
     if outcome == "completed":
-        required_list(result, "evidence")
-        required_list(result, "tests")
-        commit = required_text(result, "commit", 80)
-        git_ops.validate_revision(commit, "result.commit")
+        for field in ("evidence", "tests"):
+            if not compact or field in result:
+                required_list(result, field)
+        if not compact or "commit" in result:
+            commit = required_text(result, "commit", 80)
+            git_ops.validate_revision(commit, "result.commit")
     else:
         required_text(result, "blocker")
         required_text(result, "decision_needed")
@@ -631,6 +637,8 @@ def check_task_constraints(
     replacing: str | None = None,
     *,
     pending: list[dict[str, Any]] | None = None,
+    queued: bool = False,
+    pending_decision: str | None = None,
 ) -> list[dict[str, Any]]:
     task_id, chain_id = spec["id"], spec["chain_id"]
     pending = pending or []
@@ -652,15 +660,7 @@ def check_task_constraints(
             candidate = int(match.group("seq"))
         except (TypeError, ValueError) as exc:
             raise HubError("contract.invalid", tr("err.contract.non_numeric_seq", task_id=task_id)) from exc
-        existing_seqs = set()
-        existing_ids = [row["task_id"] for row in conn.execute("SELECT task_id FROM tasks")]
-        for existing_id in existing_ids + pending_ids:
-            existing = re.fullmatch(naming["task_pattern"], existing_id)
-            if existing and "seq" in existing.groupdict():
-                try:
-                    existing_seqs.add(int(existing.group("seq")))
-                except ValueError:
-                    continue
+        existing_seqs = task_sequences(conn, naming["task_pattern"], pending_ids)
         digits = int(naming["seq_digits"])
         if candidate in existing_seqs:
             raise HubError("contract.invalid", tr("err.contract.seq_used", seq=f"{candidate:0{digits}d}"))
@@ -674,7 +674,9 @@ def check_task_constraints(
                     candidate=f"{candidate:0{digits}d}",
                 ),
             )
-    if not conn.execute("SELECT 1 FROM decisions WHERE decision_key=?", (spec["decision_key"],)).fetchone():
+    if spec["decision_key"] != pending_decision and not conn.execute(
+        "SELECT 1 FROM decisions WHERE decision_key=?", (spec["decision_key"],)
+    ).fetchone():
         raise HubError(
             "contract.invalid",
             tr("err.contract.missing_decision", decision_key=spec["decision_key"]),
@@ -690,6 +692,8 @@ def check_task_constraints(
         if row["status"] == "cancelled":
             raise HubError("dependency.unmet", tr("err.dep.cancelled", dependency=dependency))
     git_ops.git(config, "rev-parse", "--verify", f"{spec['base_commit']}^{{commit}}")
+    if queued and not spec["allow_path_overlap"]:
+        return []
     closure = dependency_closure(conn, spec["depends_on"])
     active = conn.execute(
         "SELECT task_id,chain_id,contract_json FROM tasks "
@@ -723,6 +727,19 @@ def check_task_constraints(
     return acknowledgements
 
 
+def task_sequences(conn: sqlite3.Connection, pattern: str, pending: list[str] | None = None) -> set[int]:
+    existing_ids = [row["task_id"] for row in conn.execute("SELECT task_id FROM tasks")]
+    sequences = set()
+    for task_id in existing_ids + (pending or []):
+        match = re.fullmatch(pattern, task_id)
+        if match and match.group("seq"):
+            try:
+                sequences.add(int(match.group("seq")))
+            except ValueError:
+                continue
+    return sequences
+
+
 def insert_task(
     conn: sqlite3.Connection,
     config: dict[str, Any],
@@ -730,8 +747,10 @@ def insert_task(
     spec: dict[str, Any],
     stamp: str,
     supersedes: str | None = None,
+    *,
+    queued: bool = False,
 ) -> list[dict[str, Any]]:
-    acknowledgements = check_task_constraints(conn, config, spec, replacing=supersedes)
+    acknowledgements = check_task_constraints(conn, config, spec, replacing=supersedes, queued=queued)
     contract = {field: spec[field] for field in CONTRACT_FIELDS if field in spec}
     values = {
         "task_id": spec["id"],

@@ -29,6 +29,7 @@
   "src/agenthub/__init__.py",
   "src/agenthub/__main__.py",
   "src/agenthub/arguments.py",
+  "src/agenthub/briefs.py",
   "src/agenthub/chains.py",
   "src/agenthub/cli.py",
   "src/agenthub/config.py",
@@ -43,6 +44,7 @@
   "src/agenthub/queries.py",
   "src/agenthub/render.py",
   "src/agenthub/rpc.py",
+  "src/agenthub/scheduling.py",
   "src/agenthub/schemas/__init__.py",
   "src/agenthub/schemas/checkpoint.v1.schema.json",
   "src/agenthub/schemas/cli-envelope.v1.schema.json",
@@ -50,6 +52,7 @@
   "src/agenthub/schemas/submission.v1.schema.json",
   "src/agenthub/schemas/task-contract.v2.schema.json",
   "src/agenthub/tooling.py",
+  "src/agenthub/work.py",
   "templates/agenthub.posix.sh.tmpl",
   "templates/agenthub.windows.cmd.tmpl",
   "templates/project.example.json",
@@ -69,5 +72,6 @@
   "tests/test_schemas.py",
   "tests/test_sessions.py",
   "tests/test_tooling.py",
-  "tests/test_upgrade.py"
+  "tests/test_upgrade.py",
+  "tests/test_work.py"
 ]

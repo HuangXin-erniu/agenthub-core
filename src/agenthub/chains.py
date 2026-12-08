@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, cast
 
-from . import contracts, db, git_ops
+from . import briefs, contracts, db, git_ops
 from .config import max_contract_bytes, self_review_policy
 from .constants import MAX_CHAIN_SPEC_BYTES
 from .errors import HubError
@@ -60,8 +60,9 @@ def _step_contract(
 def _publish_step(
     conn: sqlite3.Connection, config: dict[str, Any], agent: str, device: str,
     chain_id: str, position: int, spec: dict[str, Any], stamp: str,
+    *, queued: bool = False,
 ) -> list[dict[str, Any]]:
-    acknowledgements = contracts.insert_task(conn, config, agent, spec, stamp)
+    acknowledgements = contracts.insert_task(conn, config, agent, spec, stamp, queued=queued)
     conn.execute(
         "INSERT INTO task_chain_steps(task_id,chain_id,position) VALUES(?,?,?)",
         (spec["id"], chain_id, position),
@@ -75,33 +76,38 @@ def _publish_step(
 
 def do_post(
     conn: sqlite3.Connection, config: dict[str, Any], agent: str, device: str,
-    raw: str, *, dry_run: bool = False,
+    raw: str, *, dry_run: bool = False, brief: bool = False,
 ) -> dict[str, Any]:
     contracts.identity(config, agent, device, "post")
     spec = contracts.read_json_argument(raw, "chain", MAX_CHAIN_SPEC_BYTES)
-    unknown = sorted(spec.keys() - {"id", "title", "decision_key", "target_branch", "steps"})
-    if unknown:
-        raise HubError("contract.invalid", tr("err.contract.unknown_fields", unknown=unknown))
-    chain_id = contracts.required_text(spec, "id", 120)
-    title = contracts.required_text(spec, "title", 200)
-    decision_key = contracts.required_text(spec, "decision_key", 160)
-    target = git_ops.validate_branch_name(contracts.required_text(spec, "target_branch"), "target_branch")
-    steps = spec.get("steps")
-    if not isinstance(steps, list) or not steps:
-        raise HubError("contract.invalid", tr("err.chain.steps"))
+    if not brief:
+        unknown = sorted(spec.keys() - {"id", "title", "decision_key", "target_branch", "steps"})
+        if unknown:
+            raise HubError("contract.invalid", tr("err.contract.unknown_fields", unknown=unknown))
 
     pending: list[dict[str, Any]] = []
     acknowledgements: list[dict[str, Any]] = []
     with conn:
         if not dry_run:
             conn.execute("BEGIN IMMEDIATE")
+        if brief:
+            spec = briefs.expand_chain(conn, config, spec)
+        chain_id = contracts.required_text(spec, "id", 120)
+        title = contracts.required_text(spec, "title", 200)
+        decision_key = contracts.required_text(spec, "decision_key", 160)
+        target = git_ops.validate_branch_name(contracts.required_text(spec, "target_branch"), "target_branch")
+        steps = spec.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise HubError("contract.invalid", tr("err.chain.steps"))
         if conn.execute("SELECT 1 FROM task_chains WHERE chain_id=?", (chain_id,)).fetchone():
             raise HubError("contract.invalid", tr("err.chain.duplicate", chain_id=chain_id))
-        if not conn.execute("SELECT 1 FROM decisions WHERE decision_key=?", (decision_key,)).fetchone():
+        if not brief and not conn.execute("SELECT 1 FROM decisions WHERE decision_key=?", (decision_key,)).fetchone():
             raise HubError("contract.invalid", tr("err.contract.missing_decision", decision_key=decision_key))
         base = git_ops.git(config, "rev-parse", "--verify", f"refs/heads/{target}^{{commit}}")
         stamp = db.now()
         if not dry_run:
+            if brief:
+                db.save_decision(conn, agent, device, decision_key, spec["goal"], tr("text.brief.intent"), stamp)
             conn.execute(
                 "INSERT INTO task_chains(chain_id,title,decision_key,base_commit,target_branch,status,"
                 "created_by,created_at,updated_at) VALUES(?,?,?,?,?,'running',?,?,?)",
@@ -113,9 +119,15 @@ def do_post(
             if step["branch"] == target:
                 raise HubError("contract.invalid", tr("err.chain.step_branch", branch=target))
             if dry_run:
-                acknowledgements.extend(contracts.check_task_constraints(conn, config, step, pending=pending))
+                acknowledgements.extend(contracts.check_task_constraints(
+                    conn, config, step, pending=pending, queued=True, pending_decision=decision_key if brief else None,
+                ))
             else:
-                acknowledgements.extend(_publish_step(conn, config, agent, device, chain_id, position, step, stamp))
+                acknowledgements.extend(_publish_step(
+                    conn, config, agent, device, chain_id, position, step, stamp, queued=True,
+                ))
+                if brief and position == 1:
+                    conn.execute("INSERT INTO task_dispatch(task_id,target_branch) VALUES(?,?)", (step["id"], target))
             pending.append(step)
             predecessor = step["id"]
         task_ids = [step["id"] for step in pending]
@@ -310,10 +322,14 @@ def do_review(
         stamp = db.now()
         if fix is not None:
             raw = contracts.read_json_argument(fix, "chain_step", max_contract_bytes(config))
+            if "goal" in raw:
+                raw = briefs.expand_step(conn, config, raw)
             spec = _step_contract(config, raw, chain["decision_key"], tail_result["commit"], tail["task_id"])
             if spec["branch"] == chain["target_branch"]:
                 raise HubError("contract.invalid", tr("err.chain.step_branch", branch=chain["target_branch"]))
-            acknowledgements = _publish_step(conn, config, agent, device, chain_id, tail["position"] + 1, spec, stamp)
+            acknowledgements = _publish_step(
+                conn, config, agent, device, chain_id, tail["position"] + 1, spec, stamp, queued=True,
+            )
             detail["next_task_id"] = spec["id"]
             detail["next_assignee"] = spec["assignee"]
             if acknowledgements:

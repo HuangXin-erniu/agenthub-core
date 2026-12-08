@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import sqlite3
@@ -10,12 +11,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import chains, contracts, db, lifecycle, queries, render, rpc, tooling
+from . import briefs, chains, contracts, db, lifecycle, queries, render, rpc, tooling, work
 from . import config as config_mod
 from .arguments import JSON_OPTIONS, add_global_options
 from .constants import (
     MAX_WAIT_SECONDS,
     MERGE_STRATEGIES,
+    PERMISSIONS,
     PUBLIC_COMMANDS,
     SCHEMA_VERSION,
     SUPPORTED_LANGS,
@@ -44,7 +46,7 @@ def parser() -> argparse.ArgumentParser:
     )
 
     status = subs.add_parser("status")
-    status.add_argument("agent")
+    status.add_argument("agent", nargs="?")
     status.add_argument("--all", action="store_true")
     status.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     status_filter = status.add_mutually_exclusive_group()
@@ -62,15 +64,28 @@ def parser() -> argparse.ArgumentParser:
     next_task.add_argument("--available", action="store_true")
     next_task.add_argument("--wait", type=int, metavar="SECONDS")
 
+    start = subs.add_parser("start")
+    start.add_argument("task_id", nargs="?")
+    start.add_argument("--work")
+    start.add_argument("--path", action="append", dest="paths")
+    start.add_argument("--wait", type=int, metavar="SECONDS")
+
     show = subs.add_parser("show")
-    show.add_argument("agent")
-    show.add_argument("task_id")
+    show.add_argument("agent", nargs="?")
+    show.add_argument("task_id", nargs="?")
+    show.add_argument("--task")
     show.add_argument("--submissions", type=int, default=3)
     show.add_argument("--view", choices=list(VIEW_MODES), default="full")
 
     post = subs.add_parser("post")
-    post.add_argument("agent")
-    post.add_argument(JSON_OPTIONS["post"], required=True)
+    post.add_argument("agent", nargs="?")
+    post_input = post.add_mutually_exclusive_group(required=True)
+    post_input.add_argument(JSON_OPTIONS["post"])
+    post_input.add_argument("--goal")
+    post.add_argument("--acceptance", action="append")
+    post.add_argument("--path", action="append", dest="paths")
+    post.add_argument("--assignee")
+    post.add_argument("--target-branch")
     post.add_argument("--dry-run", action="store_true", help="validate the contract without publishing it")
 
     claim = subs.add_parser("claim")
@@ -79,17 +94,21 @@ def parser() -> argparse.ArgumentParser:
     claim.add_argument("--lease-minutes", type=int)
 
     release = subs.add_parser("release")
-    release.add_argument("agent")
-    release.add_argument("task_id")
+    release.add_argument("agent", nargs="?")
+    release.add_argument("task_id", nargs="?")
+    release.add_argument("--work")
     release.add_argument("--reason", required=True)
     release.add_argument("--if-expired", action="store_true")
 
     handoff = subs.add_parser("handoff")
-    handoff.add_argument("agent")
-    handoff.add_argument("task_id")
+    handoff.add_argument("agent", nargs="?")
+    handoff.add_argument("task_id", nargs="?")
+    handoff.add_argument("--work")
     handoff.add_argument("--to-device", required=True)
     handoff.add_argument("--to-session")
-    handoff.add_argument("--note", required=True)
+    handoff.add_argument("--note")
+    handoff.add_argument("--summary")
+    handoff.add_argument("--next-step")
 
     checkpoint = subs.add_parser("checkpoint")
     checkpoint.add_argument("agent")
@@ -103,22 +122,37 @@ def parser() -> argparse.ArgumentParser:
     heartbeat.add_argument("--note", default="")
 
     submit = subs.add_parser("submit")
-    submit.add_argument("agent")
-    submit.add_argument("task_id")
-    submit.add_argument(JSON_OPTIONS["submit"], required=True)
+    submit.add_argument("agent", nargs="?")
+    submit.add_argument("task_id", nargs="?")
+    submit.add_argument("--work")
+    submit.add_argument(JSON_OPTIONS["submit"])
+    submit.add_argument("--summary")
+    submit.add_argument("--test", action="append")
+    submit.add_argument("--evidence", action="append")
+    submit.add_argument("--gate", action="append", metavar="ID=VALUE")
+    submit.add_argument("--blocked")
+    submit.add_argument("--decision-needed")
 
     review = subs.add_parser("review")
-    review.add_argument("agent")
-    review.add_argument("task_id")
+    review.add_argument("agent", nargs="?")
+    review.add_argument("task_id", nargs="?")
+    review_target = review.add_mutually_exclusive_group()
+    review_target.add_argument("--task")
+    review_target.add_argument("--chain")
     review.add_argument("--action", choices=["approve", "rework"], required=True)
-    review.add_argument("--note", required=True)
+    review.add_argument("--note")
+    review.add_argument("--submission-id", type=int)
+    review.add_argument(JSON_OPTIONS["review"])
 
     close = subs.add_parser("close")
-    close.add_argument("agent")
-    close.add_argument("task_id")
-    close.add_argument("--merge-commit", required=True)
-    close.add_argument("--target-branch", required=True)
-    close.add_argument("--note", required=True)
+    close.add_argument("agent", nargs="?")
+    close.add_argument("task_id", nargs="?")
+    close_target = close.add_mutually_exclusive_group()
+    close_target.add_argument("--task")
+    close_target.add_argument("--chain")
+    close.add_argument("--merge-commit")
+    close.add_argument("--target-branch")
+    close.add_argument("--note")
     close.add_argument("--merge-strategy", choices=list(MERGE_STRATEGIES), default="ancestor")
     close.add_argument("--allow-diverged", action="store_true")
 
@@ -128,10 +162,12 @@ def parser() -> argparse.ArgumentParser:
     cancel.add_argument("--reason", required=True)
 
     chain = subs.add_parser("chain")
-    chain_subs = chain.add_subparsers(dest="chain_action", required=True)
+    chain_subs = chain.add_subparsers(dest="chain_action", required=True, metavar="{post,show,cancel}")
     chain_post = chain_subs.add_parser("post")
-    chain_post.add_argument("agent")
-    chain_post.add_argument(JSON_OPTIONS["chain post"], required=True)
+    chain_post.add_argument("agent", nargs="?")
+    chain_input = chain_post.add_mutually_exclusive_group(required=True)
+    chain_input.add_argument(JSON_OPTIONS["chain post"])
+    chain_input.add_argument("--brief")
     chain_post.add_argument("--dry-run", action="store_true")
     chain_show = chain_subs.add_parser("show")
     chain_show.add_argument("agent")
@@ -227,6 +263,59 @@ def _wait_for_next(
         time.sleep(min(1, remaining))
 
 
+def _actor(config: dict[str, Any], args: argparse.Namespace, action: str) -> str:
+    selected = getattr(args, "agent", None) or args.default_agent
+    if selected:
+        return str(selected)
+    if action in {"claim", "submit", "handoff", "release"}:
+        return briefs.default_executor(config, None)
+    eligible = [
+        agent for agent, info in config["agents"].items()
+        if info.get("enabled", True) and any(action in PERMISSIONS.get(role, ()) for role in info["roles"])
+    ]
+    if len(eligible) == 1:
+        return str(eligible[0])
+    raise HubError("input.invalid", tr("err.work.actor"))
+
+
+def _task_id(args: argparse.Namespace) -> str:
+    task_id = args.task_id or getattr(args, "task", None)
+    if not task_id or (args.task_id and getattr(args, "task", None)):
+        raise HubError("input.invalid", tr("err.work.task_selector"))
+    return str(task_id)
+
+
+def _submission(args: argparse.Namespace) -> str | dict[str, Any]:
+    shortcuts = [args.summary, args.test, args.evidence, args.gate, args.blocked, args.decision_needed]
+    if args.result is not None:
+        if any(value is not None for value in shortcuts):
+            raise HubError("input.invalid", tr("err.work.submit_input"))
+        return str(args.result)
+    result: dict[str, Any] = {"outcome": "completed", "summary": args.summary or tr("text.work.completed")}
+    if args.blocked is not None:
+        result = {"outcome": "blocked", "summary": args.summary or args.blocked, "blocker": args.blocked,
+                  "decision_needed": args.decision_needed or tr("text.work.unblock")}
+    elif args.decision_needed is not None:
+        raise HubError("input.invalid", tr("err.work.submit_input"))
+    if args.test is not None:
+        result["tests"] = args.test
+    if args.evidence is not None:
+        result["evidence"] = args.evidence
+    if args.gate:
+        gates = {}
+        for claim in args.gate:
+            name, _, text = claim.partition("=")
+            try:
+                value = json.loads(text)
+            except ValueError as exc:
+                raise HubError("input.invalid", tr("err.work.gate")) from exc
+            if not name or name in gates or not contracts.finite_number(value):
+                raise HubError("input.invalid", tr("err.work.gate"))
+            gates[name] = value
+        result["gate_results"] = gates
+    return result
+
+
 def dispatch(
     conn: sqlite3.Connection,
     config: dict[str, Any],
@@ -236,7 +325,7 @@ def dispatch(
 ) -> dict[str, Any]:
     if args.command == "status":
         return queries.do_status(
-            conn, config, args.agent, device, args.all, args.mine, args.assignee, args.decision, args.view
+            conn, config, _actor(config, args, "status"), device, args.all, args.mine, args.assignee, args.decision, args.view
         )
     if args.command == "context":
         return queries.do_context(conn, config, args.agent, device, session, args.view)
@@ -244,36 +333,88 @@ def dispatch(
         if args.wait is not None:
             return _wait_for_next(conn, config, args.agent, device, session, args.wait)
         return queries.do_next(conn, config, args.agent, device, session, args.available)
+    if args.command == "start":
+        return work.start(
+            conn, config, _actor(config, args, "claim"), device, args.task_id, session, args.work, args.paths, args.wait,
+        )
     if args.command == "show":
-        return queries.do_show(conn, config, args.agent, device, args.task_id, session, args.submissions, args.view)
+        return queries.do_show(conn, config, _actor(config, args, "show"), device,
+                               _task_id(args), session, args.submissions, args.view)
     if args.command == "post":
-        return lifecycle.do_post(conn, config, args.agent, device, args.spec, dry_run=args.dry_run)
+        agent = _actor(config, args, "post")
+        if args.spec is not None:
+            if any(value is not None for value in (args.acceptance, args.paths, args.assignee, args.target_branch)):
+                raise HubError("input.invalid", tr("err.work.post_input"))
+            return lifecycle.do_post(conn, config, agent, device, args.spec, dry_run=args.dry_run)
+        return briefs.do_post(conn, config, agent, device, {
+            "goal": args.goal, "acceptance": args.acceptance, "assignee": args.assignee, "paths": args.paths,
+        }, args.target_branch, dry_run=args.dry_run)
     if args.command == "claim":
         return lifecycle.do_claim(conn, config, args.agent, device, args.task_id, session, args.lease_minutes)
     if args.command == "release":
-        return lifecycle.do_release(conn, config, args.agent, device, args.task_id, args.reason, session, args.if_expired)
+        agent = _actor(config, args, "release")
+        if args.work is not None:
+            if args.task_id or args.if_expired:
+                raise HubError("input.invalid", tr("err.work.task_selector"))
+            return work.release(conn, config, agent, device, args.work, session, args.reason)
+        return lifecycle.do_release(conn, config, agent, device, _task_id(args), args.reason, session, args.if_expired)
     if args.command == "handoff":
+        agent = _actor(config, args, "handoff")
+        if args.work is not None:
+            if args.task_id or args.to_session is not None or not args.summary or not args.next_step:
+                raise HubError("input.invalid", tr("err.work.handoff_input"))
+            return work.handoff(conn, config, agent, device, args.work, session, args.to_device, args.summary, args.next_step)
         return lifecycle.do_handoff(
-            conn, config, args.agent, device, args.task_id, args.to_device, args.note, session, args.to_session,
+            conn, config, agent, device, _task_id(args), args.to_device, args.note or "", session, args.to_session,
         )
     if args.command == "checkpoint":
         return lifecycle.do_checkpoint(conn, config, args.agent, device, args.task_id, args.progress, session)
     if args.command == "heartbeat":
         return lifecycle.do_heartbeat(conn, config, args.agent, device, args.task_id, session, args.lease_minutes, args.note)
     if args.command == "submit":
-        return lifecycle.do_submit(conn, config, args.agent, device, args.task_id, args.result, session)
+        agent = _actor(config, args, "submit")
+        result = _submission(args)
+        if args.work is not None:
+            if args.task_id:
+                raise HubError("input.invalid", tr("err.work.task_selector"))
+            return work.submit(conn, config, agent, device, args.work, session, result)
+        if not isinstance(result, str):
+            raise HubError("input.invalid", tr("err.work.submit_input"))
+        return lifecycle.do_submit(conn, config, agent, device, _task_id(args), result, session)
     if args.command == "review":
-        return lifecycle.do_review(conn, config, args.agent, device, args.task_id, args.action, args.note)
+        agent = _actor(config, args, "review")
+        explicit_target = args.task or args.chain
+        if explicit_target is not None and (args.task_id or args.submission_id is None):
+            raise HubError("input.invalid", tr("err.work.review_submission"))
+        note = args.note
+        if note is None and explicit_target and args.action == "approve":
+            note = tr("text.work.approved", submission_id=args.submission_id)
+        if args.chain:
+            return chains.do_review(
+                conn, config, agent, device, args.chain, args.action, args.submission_id, note or "", args.fix,
+            )
+        if args.fix is not None:
+            raise HubError("input.invalid", tr("err.chain.fix"))
+        return lifecycle.do_review(conn, config, agent, device, _task_id(args), args.action, note or "", args.submission_id)
     if args.command == "close":
+        agent = _actor(config, args, "close")
+        note = args.note if args.note is not None else tr("text.work.closed")
+        if args.chain:
+            if args.task_id or args.target_branch or args.allow_diverged:
+                raise HubError("input.invalid", tr("err.work.task_selector"))
+            return chains.do_close(conn, config, agent, device, args.chain, args.merge_commit, args.merge_strategy, note)
         return lifecycle.do_close(
-            conn, config, args.agent, device, args.task_id, args.merge_commit, args.target_branch,
-            args.note, args.merge_strategy, args.allow_diverged,
+            conn, config, agent, device, _task_id(args), args.merge_commit, args.target_branch,
+            note, args.merge_strategy, args.allow_diverged,
         )
     if args.command == "cancel":
         return lifecycle.do_cancel(conn, config, args.agent, device, args.task_id, args.reason)
     if args.command == "chain":
         if args.chain_action == "post":
-            return chains.do_post(conn, config, args.agent, device, args.spec, dry_run=args.dry_run)
+            return chains.do_post(
+                conn, config, _actor(config, args, "post"), device, args.brief if args.brief is not None else args.spec,
+                dry_run=args.dry_run, brief=args.brief is not None,
+            )
         if args.chain_action == "show":
             return chains.do_show(conn, config, args.agent, device, args.chain_id)
         if args.chain_action == "review":
@@ -387,8 +528,12 @@ def run(argv: list[str] | None = None, *, authority_rpc: bool = False) -> int:
         if args.command == "next" and args.wait is not None:
             if not args.available or not 1 <= args.wait <= MAX_WAIT_SECONDS:
                 raise HubError("input.invalid", tr("err.input.next_wait", maximum=MAX_WAIT_SECONDS))
+        if args.command == "start" and args.wait is not None and not 1 <= args.wait <= MAX_WAIT_SECONDS:
+            raise HubError("input.invalid", tr("err.work.wait", maximum=MAX_WAIT_SECONDS))
         command_key = f"chain {args.chain_action}" if args.command == "chain" else args.command
         json_option = JSON_OPTIONS.get(command_key)
+        if command_key == "chain post" and args.brief is not None:
+            json_option = "--brief"
         json_value = getattr(args, json_option[2:]) if json_option else None
         if authority_rpc and json_value is not None and json_value.startswith("@"):
             raise HubError("input.invalid", tr("err.input.rpc_shape"))
@@ -403,6 +548,7 @@ def run(argv: list[str] | None = None, *, authority_rpc: bool = False) -> int:
                     bool(args.text),
                     lang=lang,
                     compact=bool(args.compact),
+                    agent=args.default_agent,
                 )
             except FileNotFoundError as exc:
                 if args.command != "doctor":

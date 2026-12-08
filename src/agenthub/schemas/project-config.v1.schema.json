@@ -72,8 +72,15 @@
         },
         "max_active_tasks_per_executor": {
           "type": "integer",
-          "minimum": 1,
-          "maximum": 32
+          "minimum": 1
+        },
+        "default_executor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_branch": {
+          "type": "string",
+          "minLength": 1
         },
         "max_contract_bytes": {
           "type": "integer",
@@ -145,7 +152,9 @@
       "properties": {
         "task_pattern": { "type": "string", "minLength": 1 },
         "chain_pattern": { "type": "string", "minLength": 1 },
-        "seq_digits": { "type": "integer", "minimum": 3, "maximum": 6 }
+        "seq_digits": { "type": "integer", "minimum": 3, "maximum": 6 },
+        "task_template": { "type": "string", "minLength": 1 },
+        "chain_template": { "type": "string", "minLength": 1 }
       }
     }
   },
@@ -173,8 +182,7 @@
         },
         "max_active_tasks": {
           "type": "integer",
-          "minimum": 1,
-          "maximum": 32
+          "minimum": 1
         },
         "self_review": {
           "type": "string",

@@ -29,14 +29,13 @@ The structural audit fails when `VERSION` has no matching changelog section.
    ```
 
    In a development checkout that contains private registrations, run the audit, tests and working-tree release scan in an isolated core copy; use `--staged` or `--history` for the real checkout.
-5. Commit with `Release AgentHub Core X.Y.Z`, push `main`, and wait for CI on that
-   commit to pass before tagging.
+5. Commit with `Release AgentHub Core X.Y.Z` using the maintainer's public Git
+   identity. Open a PR, wait for its CI, then merge. Tag the exact merge commit
+   after the `main` CI run for that commit passes.
 
 ## Tag and GitHub Release
 
 ```sh
-git push origin main
-# wait for CI on that commit to pass
 git tag -a vX.Y.Z -m "AgentHub Core vX.Y.Z: <one-line summary>" HEAD
 git push origin vX.Y.Z
 ```
@@ -53,7 +52,9 @@ gh release create vX.Y.Z dist/agenthub_core-X.Y.Z-py3-none-any.whl --verify-tag 
 - Use annotated tags only. Never move, delete or force-push a published tag.
 - For historical releases, attach a wheel only if the tagged source supports building one.
 - The newest release is `Latest`. When backfilling an older version, pass `--latest=false` so the current release keeps the flag.
-- Keep the release notes factual and identical in intent to the changelog. For a version that predates the changelog, write a short summary from the commit and README.
+- Lead with what users can now do. Summarize behavior changes, upgrade steps and
+  the installation command. Keep English and Simplified Chinese summaries aligned
+  with the changelog and the published wheel.
 
 ## Historical releases
 
