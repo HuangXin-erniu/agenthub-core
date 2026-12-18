@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.6.1 — 2026-12-18
+
+### Fixed
+
+- Release a planning draft's proposed scope when its window releases the draft or its 30-minute planning lease expires. A later window starts a fresh planning session for the task, can choose a different scope, and is not blocked by the discarded proposal.
+- Extend a running chain's path reservation immediately when `chain review --action rework --fix` appends a correction. Other tasks that try to claim the correction's new paths wait for the chain instead of starting first.
+- Reject `handoff` and legacy `claim` requests that target a session already holding a live planning draft. A session cannot be assigned unrelated in-progress work alongside its draft, so the draft remains reachable from its own window.
+
+### Upgrade notes
+
+Configuration stays at Schema 1 and the database stays at Schema 7. No migration or command change is required. Existing registrations, queued work, worktrees, and 2.6.0 state databases remain compatible. Update the installed wheel and check `agenthub --version` reports `AgentHub 2.6.1`.
+
 ## 2.6.0 — 2026-12-08
 
 - Publish a task from a goal and acceptance criteria. Start and resume work with one window binding, submit its Git HEAD, and transfer progress and ownership together.
