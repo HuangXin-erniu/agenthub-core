@@ -12,6 +12,20 @@ from .errors import HubError
 from .i18n import tr
 
 
+def _session_occupied(conn: sqlite3.Connection, agent: str, session: str, *, exclude_task_id: str) -> bool:
+    """Whether a session already owns active work or a live planning draft."""
+    found = conn.execute(
+        "SELECT 1 FROM tasks t WHERE t.claimed_by=? AND t.claim_session=? "
+        "AND t.status='in_progress' AND t.task_id<>? "
+        "UNION ALL "
+        "SELECT 1 FROM tasks t JOIN task_dispatch d USING(task_id) "
+        "WHERE t.assignee=? AND t.status='ready' AND d.planning_session=? AND d.planning_until>? "
+        "AND t.task_id<>? LIMIT 1",
+        (agent, session, exclude_task_id, agent, session, db.now(), exclude_task_id),
+    ).fetchone()
+    return found is not None
+
+
 def do_post(
     conn: sqlite3.Connection,
     config: dict[str, Any],
@@ -74,9 +88,7 @@ def claim_task(
         raise HubError("task.state", tr("err.task.not_claimable", task_id=task_id, status=row["status"]))
     if session_policy(config) == "required" and not session:
         raise HubError("task.session", tr("err.task.session_claim_required"))
-    if session and conn.execute(
-        "SELECT 1 FROM tasks WHERE claimed_by=? AND claim_session=? AND status='in_progress'", (agent, session)
-    ).fetchone():
+    if session and _session_occupied(conn, agent, session, exclude_task_id=task_id):
         raise HubError("task.session", tr("err.work.window_busy"))
     if not dependencies_checked:
         dependencies = contracts.dependency_state(conn, row)
@@ -317,10 +329,7 @@ def do_handoff(
                     tr("err.task.state_handoff_device", active_device=row["active_device"]),
                 )
             contracts.require_session(config, row, session, "handoff")
-        if new_session and conn.execute(
-            "SELECT 1 FROM tasks WHERE claimed_by=? AND claim_session=? AND status='in_progress' AND task_id<>?",
-            (executor, new_session, task_id),
-        ).fetchone():
+        if new_session and _session_occupied(conn, executor, new_session, exclude_task_id=task_id):
             raise HubError("task.session", tr("err.work.window_busy"))
         if progress is not None:
             if forced:

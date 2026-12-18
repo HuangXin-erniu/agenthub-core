@@ -20,6 +20,15 @@ def _new_id() -> str:
     return uuid4().hex
 
 
+def _clear_planning_draft(conn: sqlite3.Connection, task_id: str) -> None:
+    """Drop a planning window's proposed scope when its planning lease ends."""
+    conn.execute(
+        "UPDATE task_dispatch SET scope_json=NULL,work_id=NULL,planning_session=NULL,"
+        "planning_device=NULL,planning_until=NULL WHERE task_id=?",
+        (task_id,),
+    )
+
+
 def _bind(
     conn: sqlite3.Connection, task_id: str, work_id: str, session: str | None, device: str | None,
 ) -> None:
@@ -194,6 +203,9 @@ def _start_once(
             task = row["task_id"]
             dispatch = db.dispatch_row(conn, task)
             owner = scheduling.planning_owner(dispatch)
+            if dispatch is not None and dispatch["planning_until"] is not None and owner is None:
+                _clear_planning_draft(conn, task)
+                dispatch = None
             owns_plan = owner == (session, device)
             if owner is not None and not owns_plan:
                 result["blocked"].append({"task_id": task, "reason": "planning.owned"})
@@ -286,10 +298,7 @@ def release(
         conn.execute("BEGIN IMMEDIATE")
         row, owner = _owned_work(conn, work_id, agent, device, session, planning=True)
         if row["status"] == "ready":
-            conn.execute(
-                "UPDATE task_dispatch SET work_id=NULL,planning_session=NULL,planning_device=NULL,planning_until=NULL "
-                "WHERE task_id=?", (row["task_id"],),
-            )
+            _clear_planning_draft(conn, row["task_id"])
             db.record(conn, agent, device, "task.plan.release", row["task_id"], {"reason": reason})
             return {"task_id": row["task_id"], "status": "ready", "warnings": []}
     return lifecycle.do_release(conn, config, agent, device, row["task_id"], reason, owner)

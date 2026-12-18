@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from contextlib import closing
 
 from support import ROOT, HubFixture, git
 
@@ -179,3 +180,138 @@ class WorkTests(HubFixture):
         self.assertTrue(self.call("--device", "client_primary", "--agent", "admin_agent", "close",
                                   "--chain", posted["id"])["patch_verified"])
         self.assertEqual(self.call(*self.start_args("other"), outsider)["task"]["id"], outsider)
+
+    def test_released_planning_draft_releases_its_proposed_scope(self):
+        self.prepare()
+        first = self.brief("First unspecified change")
+        second = self.brief("Second unspecified change")
+        first_plan = self.call(*self.start_args("first"))
+        second_plan = self.call(*self.start_args("second"))
+        self.assertEqual((first_plan["status"], second_plan["status"]), ("planning", "planning"))
+        claimed = self.call(
+            *self.start_args("first"), "--work", first_plan["work"], "--path", "README.md",
+        )
+        self.assertEqual((claimed["status"], claimed["task"]["id"]), ("working", first))
+        waiting = self.call(
+            *self.start_args("second"), "--work", second_plan["work"], "--path", "README.md",
+        )
+        self.assertEqual(waiting["status"], "waiting")
+        released = self.call(
+            "--device", "authority", "--agent", "worker_a", "release", "--work", second_plan["work"],
+            "--reason", "discard the proposed plan",
+        )
+        self.assertEqual((released["task_id"], released["status"]), (second, "ready"))
+        replanned = self.call(*self.start_args("fresh"), second)
+        self.assertEqual((replanned["status"], replanned["task"]["id"]), ("planning", second))
+        working = self.call(
+            *self.start_args("fresh"), "--work", replanned["work"], "--path", "src/second.py",
+        )
+        self.assertEqual((working["status"], working["task"]["paths"]), ("working", ["src/second.py"]))
+
+    def test_expired_planning_handle_does_not_keep_its_proposed_scope(self):
+        self.prepare()
+        self.brief("First unspecified change")
+        second = self.brief("Second unspecified change")
+        first_plan = self.call(*self.start_args("first"))
+        second_plan = self.call(*self.start_args("second"))
+        self.call(*self.start_args("first"), "--work", first_plan["work"], "--path", "README.md")
+        waiting = self.call(
+            *self.start_args("second"), "--work", second_plan["work"], "--path", "README.md",
+        )
+        self.assertEqual(waiting["status"], "waiting")
+        with closing(self.database()) as conn:
+            conn.execute(
+                "UPDATE task_dispatch SET planning_until=? WHERE task_id=?",
+                ("2000-01-01T00:00:00+00:00", second),
+            )
+            conn.commit()
+        expired = self.call_error(
+            *self.start_args("second"), "--work", second_plan["work"], "--path", "README.md",
+        )
+        self.assertEqual(expired.code, "work.inactive")
+        replanned = self.call(*self.start_args("fresh"), second)
+        self.assertEqual((replanned["status"], replanned["task"]["id"]), ("planning", second))
+        working = self.call(
+            *self.start_args("fresh"), "--work", replanned["work"], "--path", "src/second.py",
+        )
+        self.assertEqual((working["status"], working["task"]["paths"]), ("working", ["src/second.py"]))
+
+    def test_chain_review_correction_reserves_its_additional_paths(self):
+        self.prepare()
+        brief = {"goal": "Deliver a coherent change", "steps": [
+            {"goal": "First change", "acceptance": ["The first file exists"], "paths": ["first.txt"]},
+            {"goal": "Second change", "acceptance": ["The second file exists"], "paths": ["second.txt"]},
+        ]}
+        brief_path = self.root / "chain.json"
+        brief_path.write_text(json.dumps(brief), encoding="utf-8")
+        posted = self.call(
+            "--device", "client_primary", "--agent", "planner_agent", "chain", "post",
+            "--brief", "@" + str(brief_path),
+        )
+        first, second = posted["steps"]
+        active = self.call(*self.start_args("chain"), first)
+        self.commit_work(first, "first.txt", "first\n")
+        self.finish(active["work"])
+        following = self.call(*self.start_args("chain"), second)
+        commit = self.commit_work(second, "second.txt", "second\n")
+        receipt = self.finish(following["work"])
+        fix = {"goal": "Correct the reviewed result", "acceptance": ["Correction is verified"],
+               "paths": ["third.txt"]}
+        fix_path = self.root / "fix.json"
+        fix_path.write_text(json.dumps(fix), encoding="utf-8")
+        reviewed = self.call(
+            "--device", "client_primary", "--agent", "planner_agent", "chain", "review", "planner_agent",
+            posted["id"], "--action", "rework", "--submission-id", str(receipt["submission_id"]),
+            "--note", "needs a correction", "--fix", "@" + str(fix_path),
+        )
+        fix_id = reviewed["next_task_id"]
+        outsider = self.brief("Conflicting follow-up", "third.txt")
+        blocked = self.call(*self.start_args("other"), outsider)
+        self.assertEqual(blocked["status"], "waiting")
+        self.assertEqual(blocked["blocked"][0]["conflicts"][0]["held_path"], "third.txt")
+        correction = self.call(*self.start_args("chain"), fix_id)
+        self.assertEqual(correction["status"], "working")
+        self.assertEqual(correction["task"]["id"], fix_id)
+        self.assertEqual(correction["task"]["paths"], ["third.txt"])
+        self.assertEqual(correction["task"]["base_commit"], commit)
+
+    def test_handoff_cannot_enter_a_session_holding_a_planning_draft(self):
+        self.prepare()
+        active_task = self.brief("Known active change", "a.txt")
+        draft_task = self.brief("Unspecified second change")
+        active = self.call(*self.start_args("work"), active_task)
+        draft = self.call(*self.start_args("plan"))
+        self.assertEqual((active["status"], draft["status"]), ("working", "planning"))
+        progress = json.dumps({"summary": "halfway", "next_step": "finish"})
+        self.call(
+            "--device", "authority", "--agent", "worker_a", "--session", "work",
+            "checkpoint", "worker_a", active_task, "--progress", progress,
+        )
+        denied = self.call_error(
+            "--device", "authority", "--agent", "worker_a", "--session", "work",
+            "handoff", "worker_a", active_task, "--to-device", "authority", "--to-session", "plan",
+            "--note", "move into the planning window",
+        )
+        self.assertEqual(denied.code, "task.session")
+        still_active = self.call(*self.start_args("work"))
+        self.assertEqual((still_active["status"], still_active["task"]["id"], still_active["work"]),
+                         ("working", active_task, active["work"]))
+        still_planning = self.call(*self.start_args("plan"))
+        self.assertEqual((still_planning["status"], still_planning["task"]["id"], still_planning["work"]),
+                         ("planning", draft_task, draft["work"]))
+
+    def test_legacy_claim_cannot_enter_a_session_holding_a_planning_draft(self):
+        self.prepare()
+        draft_task = self.brief("Unspecified first change")
+        known_task = self.brief("Known second change", "src/second.py")
+        draft = self.call(*self.start_args("plan"))
+        denied = self.call_error(
+            "--device", "authority", "--agent", "worker_a", "--session", "plan",
+            "claim", "worker_a", known_task,
+        )
+        self.assertEqual(denied.code, "task.session")
+        still_planning = self.call(*self.start_args("plan"))
+        self.assertEqual((still_planning["status"], still_planning["task"]["id"], still_planning["work"]),
+                         ("planning", draft_task, draft["work"]))
+        claimed = self.call(*self.start_args("other"), known_task)
+        self.assertEqual((claimed["status"], claimed["task"]["id"]), ("working", known_task))
