@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, cast
 
-from . import briefs, contracts, db, git_ops
+from . import briefs, contracts, db, git_ops, scheduling
 from .config import max_contract_bytes, self_review_policy
 from .constants import MAX_CHAIN_SPEC_BYTES
 from .errors import HubError
@@ -330,6 +330,9 @@ def do_review(
             acknowledgements = _publish_step(
                 conn, config, agent, device, chain_id, tail["position"] + 1, spec, stamp, queued=True,
             )
+            tail_step = db.chain_step(conn, str(tail["task_id"]))
+            assert tail_step is not None
+            scheduling.reserve_chain_paths(conn, tail_step)
             detail["next_task_id"] = spec["id"]
             detail["next_assignee"] = spec["assignee"]
             if acknowledgements:
