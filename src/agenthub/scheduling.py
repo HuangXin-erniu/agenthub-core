@@ -24,20 +24,25 @@ def normalize_scope(paths: list[str]) -> list[str]:
 
 def paths_for_task(
     conn: sqlite3.Connection, row: sqlite3.Row, contract: dict[str, Any] | None = None,
+    *, at: str | None = None,
 ) -> list[str] | None:
     dispatch = db.dispatch_row(conn, row["task_id"])
-    if dispatch is not None and dispatch["scope_json"] is not None:
-        return contracts.required_list(
-            {"paths": db.load_state_json(dispatch["scope_json"], f"scope {row['task_id']}")}, "paths"
-        )
-    if dispatch is not None and dispatch["target_branch"] is not None and db.chain_step(conn, row["task_id"]) is None:
-        return None
+    if dispatch is not None:
+        # A scope saved while waiting on a conflict belongs to its planning lease.
+        if dispatch["scope_json"] is not None and (
+            dispatch["planning_until"] is None or planning_owner(dispatch, at=at) is not None
+        ):
+            return contracts.required_list(
+                {"paths": db.load_state_json(dispatch["scope_json"], f"scope {row['task_id']}")}, "paths"
+            )
+        if dispatch["target_branch"] is not None and db.chain_step(conn, row["task_id"]) is None:
+            return None
     contract = contract if contract is not None else contracts.task_contract(row)
     return contracts.required_list(contract, "allowed_paths")
 
 
-def planning_owner(dispatch: sqlite3.Row | None) -> tuple[str, str] | None:
-    if dispatch is not None and (dispatch["planning_until"] or "") > db.now():
+def planning_owner(dispatch: sqlite3.Row | None, *, at: str | None = None) -> tuple[str, str] | None:
+    if dispatch is not None and (dispatch["planning_until"] or "") > (at or db.now()):
         return dispatch["planning_session"], dispatch["planning_device"]
     return None
 

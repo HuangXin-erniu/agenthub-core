@@ -277,7 +277,9 @@ recomputes the gate result instead of trusting any stored pass flag.
 `goal`, a non-empty `acceptance` array, and `paths`. A brief can set a common
 `assignee` or `target_branch`, and a step can override its assignee. The authority
 reserves the union of step paths on the first claim. A later correction reserves
-its additional paths before execution.
+its additional paths as part of review. When another task or chain already holds
+an overlapping reservation, the correction returns `path.overlap` and the chain
+stays in review. Retry once the conflicting reservation clears.
 
 `chain post <agent> --spec @chain.json [--dry-run]` takes `id`, `title`, `decision_key`,
 `target_branch`, and an ordered `steps` array. Each step is a Task Contract 2.0 object

@@ -330,6 +330,9 @@ def do_review(
             acknowledgements = _publish_step(
                 conn, config, agent, device, chain_id, tail["position"] + 1, spec, stamp, queued=True,
             )
+            conflicts = scheduling.path_conflicts(conn, tail)
+            if conflicts:
+                raise HubError("path.overlap", tr("err.work.overlap"), {"conflicts": conflicts})
             tail_step = db.chain_step(conn, str(tail["task_id"]))
             assert tail_step is not None
             scheduling.reserve_chain_paths(conn, tail_step)
