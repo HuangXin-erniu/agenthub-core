@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.6.2 — 2026-12-22
+
+### Fixed
+
+- Ignore expired planning scopes when checking whether a task can be claimed. Legacy `claim` no longer starts work with a discarded draft's paths, and `start` can open a fresh draft for the task.
+- Reject a chain correction whose expanded reservation overlaps paths already held by other work. The chain stays in review so the reviewer can retry after the conflicting reservation clears.
+- Require an exact, dated release heading in the structural audit. Report unreadable sources, Python compile errors and runtime import failures as structured findings.
+
+### Upgrade notes
+
+Upgrade the installed wheel and confirm that `agenthub --version` reports `AgentHub 2.6.2`. Existing Schema 1 registrations and Schema 7 databases work without migration.
+
 ## 2.6.1 — 2026-12-18
 
 ### Fixed

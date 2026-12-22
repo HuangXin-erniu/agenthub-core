@@ -282,6 +282,37 @@ class ChainTests(HubFixture):
         checked = self.chain_show()["steps"]
         self.assertEqual([step["result"]["commit"] for step in checked], [first, second, last])
 
+    def test_chain_rework_keeps_prior_reservation_when_correction_conflicts(self):
+        self.decide()
+        self.chain_post(self.step("T-A"))
+        self.claim("T-A", session="window-a")
+        tail = self.call(*self.submit_args("T-A", self.commit_work("T-A")))["submission_id"]
+
+        self.post(self.packet("T-OTHER", "worker_b", allowed_paths=["extra.txt"], allow_path_overlap=False))
+        other = self.claim("T-OTHER", "worker_b", session="window-b")["task"]
+        self.call("--device", "authority", "--session", "window-b", "release", "worker_b", "T-OTHER",
+                  "--reason", "resume later")
+
+        fix = self.step("T-FIX", allowed_paths=["extra.txt"])
+        error = self.call_error(
+            "--device", "client_primary", "chain", "review", "planner_agent", "RUN-1",
+            "--action", "rework", "--submission-id", str(tail), "--note", "review evidence",
+            "--fix", json.dumps(fix),
+        )
+        self.assertEqual(error.code, "path.overlap")
+        self.assertEqual(error.details["conflicts"], [
+            {"task_id": "T-OTHER", "path": "extra.txt", "held_path": "extra.txt"},
+        ])
+        chain = self.chain_show()
+        self.assertEqual(chain["status"], "review")
+        self.assertEqual(chain["tail_submission_id"], tail)
+        self.assertEqual([step["id"] for step in chain["steps"]], ["T-A"])
+        resumed = self.claim("T-OTHER", "worker_b", session="window-c")["task"]
+        self.assertEqual(resumed["worktree_path"], other["worktree_path"])
+
+        self.call("--device", "client_primary", "cancel", "admin_agent", "T-OTHER", "--reason", "done for now")
+        self.assertEqual(self.chain_review(tail, action="rework", fix=fix)["next_task_id"], "T-FIX")
+
     def test_batch_preview_and_failed_publication_leave_no_rows(self):
         value = self.config_value()
         value["task_naming"] = {"task_pattern": r"T-(?P<seq>\d{3})",

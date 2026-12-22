@@ -43,6 +43,7 @@ def _bind(
 
 def _owned_work(
     conn: sqlite3.Connection, work_id: str, agent: str, device: str, session: str | None, *, planning: bool = False,
+    at: str | None = None,
 ) -> tuple[sqlite3.Row, str]:
     dispatch = conn.execute("SELECT * FROM task_dispatch WHERE work_id=?", (work_id,)).fetchone()
     if dispatch is not None:
@@ -52,7 +53,7 @@ def _owned_work(
         elif (
             planning and row["status"] == "ready" and row["assignee"] == agent
         ):
-            owner, owner_device = scheduling.planning_owner(dispatch) or (None, None)
+            owner, owner_device = scheduling.planning_owner(dispatch, at=at) or (None, None)
         else:
             owner, owner_device = None, None
         if owner and owner_device == device and session in (None, owner):
@@ -105,7 +106,7 @@ def _planning(
 
 
 def _session_task(
-    conn: sqlite3.Connection, agent: str, device: str, session: str, task_id: str | None,
+    conn: sqlite3.Connection, agent: str, device: str, session: str, task_id: str | None, at: str,
 ) -> sqlite3.Row | None:
     active = conn.execute(
         "SELECT * FROM tasks WHERE claimed_by=? AND claim_session=? AND status='in_progress' "
@@ -119,7 +120,7 @@ def _session_task(
         "SELECT t.*,d.planning_device FROM task_dispatch d JOIN tasks t USING(task_id) "
         "WHERE t.assignee=? AND d.planning_session=? AND t.status='ready' AND d.planning_until>? "
         "ORDER BY t.task_id LIMIT 1",
-        (agent, session, db.now()),
+        (agent, session, at),
     ).fetchone()
     if draft and (draft["planning_device"] != device or (task_id is not None and draft["task_id"] != task_id)):
         raise HubError("task.session", tr("err.work.window_busy"))
@@ -157,14 +158,15 @@ def _start_once(
 ) -> dict[str, Any]:
     with conn:
         conn.execute("BEGIN IMMEDIATE")
+        at = db.now()
         current = None
         if work_id:
-            current, session = _owned_work(conn, work_id, agent, device, session, planning=True)
+            current, session = _owned_work(conn, work_id, agent, device, session, planning=True, at=at)
             if task_id and current["task_id"] != task_id:
                 raise HubError("task.session", tr("err.work.window_busy"))
         session = session or _new_id()
         if current is None:
-            current = _session_task(conn, agent, device, session, task_id)
+            current = _session_task(conn, agent, device, session, task_id, at)
         if current is not None and current["status"] == "in_progress":
             if scope is not None:
                 _change_working_scope(conn, config, current, scope, agent, device)
@@ -202,7 +204,7 @@ def _start_once(
         for row, dependency in candidates:
             task = row["task_id"]
             dispatch = db.dispatch_row(conn, task)
-            owner = scheduling.planning_owner(dispatch)
+            owner = scheduling.planning_owner(dispatch, at=at)
             if dispatch is not None and dispatch["planning_until"] is not None and owner is None:
                 _clear_planning_draft(conn, task)
                 dispatch = None
@@ -219,7 +221,7 @@ def _start_once(
             if scope is not None:
                 assert owns_plan
                 _set_scope(conn, task, scope, agent, device)
-            requested = scheduling.paths_for_task(conn, row)
+            requested = scheduling.paths_for_task(conn, row, at=at)
             if requested is None:
                 _bind(conn, task, handle, session, device)
                 return _planning(conn, config, row, handle, session)

@@ -229,6 +229,14 @@ class WorkTests(HubFixture):
             *self.start_args("second"), "--work", second_plan["work"], "--path", "README.md",
         )
         self.assertEqual(expired.code, "work.inactive")
+        moved = self.call(*self.start_args("first"), "--work", first_plan["work"], "--path", "src/first.py")
+        self.assertEqual(moved["task"]["paths"], ["src/first.py"])
+        legacy = ("--device", "authority", "--session", "legacy", "claim", "worker_a")
+        self.assertEqual(self.call_error(*legacy, second).code, "task.state")
+        skipped = self.call(*legacy)
+        self.assertIsNone(skipped["task"])
+        self.assertEqual(skipped["skipped"], [{"task_id": second, "reason": "needs_scope", "conflicts": []}])
+        self.assertFalse(self.worktree(second).exists())
         replanned = self.call(*self.start_args("fresh"), second)
         self.assertEqual((replanned["status"], replanned["task"]["id"]), ("planning", second))
         working = self.call(

@@ -105,12 +105,14 @@ def claim_task(
     seconds = contracts.lease_seconds_argument(lease_minutes)
     contracts.ensure_capacity(conn, config, agent)
     if not scope_checked:
-        owner = scheduling.planning_owner(db.dispatch_row(conn, task_id))
+        at = db.now()
+        owner = scheduling.planning_owner(db.dispatch_row(conn, task_id), at=at)
         if owner is not None and owner != (session, device):
             raise HubError("task.session", tr("err.work.window_busy"))
-        if scheduling.paths_for_task(conn, row) is None:
+        scope = scheduling.paths_for_task(conn, row, at=at)
+        if scope is None:
             raise HubError("task.state", tr("err.work.needs_scope"))
-        conflicts = scheduling.path_conflicts(conn, row, legacy=True)
+        conflicts = scheduling.path_conflicts(conn, row, scope=scope, legacy=True)
         if conflicts:
             raise HubError("path.overlap", tr("err.work.overlap"), {"conflicts": conflicts})
     step = db.chain_step(conn, task_id)
@@ -174,11 +176,12 @@ def do_claim(
                         "dependencies": items,
                     })
                     continue
-                owner = scheduling.planning_owner(db.dispatch_row(conn, row["task_id"]))
+                at = db.now()
+                owner = scheduling.planning_owner(db.dispatch_row(conn, row["task_id"]), at=at)
                 if owner is not None and owner != (session, device):
                     skipped.append({"task_id": row["task_id"], "reason": "planning.owned"})
                     continue
-                scope = scheduling.paths_for_task(conn, row)
+                scope = scheduling.paths_for_task(conn, row, at=at)
                 conflicts = scheduling.path_conflicts(conn, row, scope=scope, legacy=True) if scope is not None else []
                 if scope is None or conflicts:
                     skipped.append({
@@ -186,7 +189,10 @@ def do_claim(
                         "conflicts": conflicts,
                     })
                     continue
-                packet = claim_task(conn, config, agent, device, row, session, lease_minutes, dependencies_checked=True)
+                packet = claim_task(
+                    conn, config, agent, device, row, session, lease_minutes,
+                    dependencies_checked=True, scope_checked=True,
+                )
                 break
         active = len(contracts.active_task_ids(conn, agent))
         conn.commit()

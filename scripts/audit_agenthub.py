@@ -2,7 +2,6 @@
 """Read-only structural audit for core checkouts and private registrations."""
 from __future__ import annotations
 
-import ast
 import importlib.util
 import json
 import re
@@ -55,9 +54,10 @@ def instruction_files(value: object) -> set[str]:
 def changelog_findings(root: Path, version: str) -> list[str]:
     try:
         changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         return ["version:CHANGELOG.md"]
-    return [] if f"## {version} —" in changelog else ["version:CHANGELOG.md"]
+    heading = rf"^## {re.escape(version)} — [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[ \t]*$"
+    return [] if re.search(heading, changelog, re.MULTILINE) else ["version:CHANGELOG.md"]
 
 
 def _core_python_surfaces(root: Path) -> list[str]:
@@ -85,8 +85,8 @@ def audit(root: Path = ROOT) -> dict:
     ]
     for relative in [*core_surfaces, *script_files]:
         try:
-            ast.parse((root / relative).read_text(encoding="utf-8"), filename=relative)
-        except (OSError, SyntaxError):
+            compile((root / relative).read_text(encoding="utf-8"), relative, "exec", dont_inherit=True)
+        except (OSError, SyntaxError, UnicodeError):
             findings.append(f"syntax:{relative}")
     if findings:
         return {"ok": False, "projects": 0, "findings": findings}
@@ -102,6 +102,8 @@ def audit(root: Path = ROOT) -> dict:
         hub = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = hub
         spec.loader.exec_module(hub)
+    except Exception:
+        return {"ok": False, "projects": 0, "findings": ["runtime:import:agent_hub.py"]}
     finally:
         if added_sys_path and str(src_dir) in sys.path:
             sys.path.remove(str(src_dir))
@@ -131,7 +133,7 @@ def audit(root: Path = ROOT) -> dict:
     for surface in marker_surfaces:
         try:
             content = (root / surface).read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeError):
             findings.append(f"read:{surface}")
             continue
         for marker in FORBIDDEN_CORE_MARKERS:

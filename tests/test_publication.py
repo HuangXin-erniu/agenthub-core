@@ -67,6 +67,45 @@ class PublicationTests(unittest.TestCase):
             )
             self.assertIn("version:CHANGELOG.md", audit.changelog_findings(root, hub.VERSION))
 
+    def test_changelog_requires_a_dated_release_heading(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            changelog = root / "CHANGELOG.md"
+            for content in (
+                f"> ## {hub.VERSION} — 2026-12-01\n".encode(),
+                f"## {hub.VERSION} — pending\n".encode(),
+                b"\xff",
+            ):
+                with self.subTest(content=content):
+                    changelog.write_bytes(content)
+                    self.assertEqual(audit.changelog_findings(root, hub.VERSION), ["version:CHANGELOG.md"])
+
+    def test_audit_reports_broken_python_as_findings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _copy_core_tree(root)
+            shim = root / "agent_hub.py"
+            for content, finding in (
+                (b"return\n", "syntax:agent_hub.py"),
+                (b"\xff", "syntax:agent_hub.py"),
+                (b"raise ImportError('unavailable')\n", "runtime:import:agent_hub.py"),
+            ):
+                with self.subTest(content=content):
+                    shim.write_bytes(content)
+                    result = audit.audit(root)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["findings"], [finding])
+
+    def test_audit_reports_non_utf8_schema_as_unreadable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _copy_core_tree(root)
+            relative = "src/agenthub/schemas/checkpoint.v1.schema.json"
+            (root / relative).write_bytes(b"\xff")
+            result = audit.audit(root)
+            self.assertFalse(result["ok"])
+            self.assertIn(f"read:{relative}", result["findings"])
+
     def test_private_registration_audit_accepts_generic_names_and_legacy_keys(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

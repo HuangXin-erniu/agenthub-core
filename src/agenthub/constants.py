@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
-VERSION = "2.6.1"
+VERSION = "2.6.2"
 SCHEMA_VERSION = 7
 CONFIG_SCHEMA = 1
 
