@@ -422,6 +422,8 @@ def executor_task_row(
     agent: str,
     session: str | None,
     available: bool = False,
+    *,
+    device: str | None = None,
 ) -> tuple[sqlite3.Row | None, list[dict[str, Any]]]:
     """Pick one task for a window without ever handing it another window's claim."""
 
@@ -452,10 +454,15 @@ def executor_task_row(
                     "reason": "session_owned" if row["claim_session"] else "session_required",
                 })
 
+    at = db.now()
     for row, state in contracts.ready_task_candidates(conn, agent):
         issue = contracts.claim_dependency_issue(conn, config, row, state)
         if issue is None:
-            scope = scheduling.paths_for_task(conn, row)
+            owner = scheduling.planning_owner(db.dispatch_row(conn, row["task_id"]), at=at)
+            if owner is not None and owner != (session, device):
+                issue = ("planning.owned", [])
+        if issue is None:
+            scope = scheduling.paths_for_task(conn, row, at=at)
             conflicts = scheduling.path_conflicts(conn, row, scope=scope, legacy=True) if scope is not None else []
             if scope is not None and not conflicts:
                 return row, excluded
@@ -491,7 +498,7 @@ def do_context(
     excluded: list[dict[str, Any]] = []
     focus: dict[str, Any] | None = None
     if executor:
-        row, excluded = executor_task_row(conn, config, agent, session)
+        row, excluded = executor_task_row(conn, config, agent, session, device=device)
         if row:
             focus = task_packet(conn, row, config, session, view=view)
     decision_rows = conn.execute(
@@ -559,7 +566,9 @@ def do_next(
         blocked_reason = "task.session"
     elif available and limit is not None and active >= limit:
         blocked_reason = "task.capacity"
-    row, excluded = (None, []) if blocked_reason else executor_task_row(conn, config, agent, session, available)
+    row, excluded = (None, []) if blocked_reason else executor_task_row(
+        conn, config, agent, session, available, device=device,
+    )
     packet = task_packet(conn, row, config, session) if row else None
     if packet and row is not None:
         packet["device_access"] = (

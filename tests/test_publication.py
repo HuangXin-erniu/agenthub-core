@@ -74,11 +74,25 @@ class PublicationTests(unittest.TestCase):
             for content in (
                 f"> ## {hub.VERSION} — 2026-12-01\n".encode(),
                 f"## {hub.VERSION} — pending\n".encode(),
+                f"## {hub.VERSION} — 2026-02-29\n".encode(),
+                f"## {hub.VERSION} — 2026-13-01\n".encode(),
                 b"\xff",
             ):
                 with self.subTest(content=content):
                     changelog.write_bytes(content)
                     self.assertEqual(audit.changelog_findings(root, hub.VERSION), ["version:CHANGELOG.md"])
+
+    def test_audit_uses_the_requested_checkout_even_after_another_import(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _copy_core_tree(root)
+            constants = root / "src/agenthub/constants.py"
+            constants.write_text(constants.read_text(encoding="utf-8") + '\nVERSION = "0.0.0"\n', encoding="utf-8")
+            original = sys.modules["agenthub"]
+            result = audit.audit(root)
+            self.assertIs(sys.modules["agenthub"], original)
+            self.assertEqual(result["version"], "0.0.0")
+            self.assertIn("version:CHANGELOG.md", result["findings"])
 
     def test_audit_reports_broken_python_as_findings(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -89,6 +103,7 @@ class PublicationTests(unittest.TestCase):
                 (b"return\n", "syntax:agent_hub.py"),
                 (b"\xff", "syntax:agent_hub.py"),
                 (b"raise ImportError('unavailable')\n", "runtime:import:agent_hub.py"),
+                (b"# Incomplete entrypoint\n", "runtime:import:agent_hub.py"),
             ):
                 with self.subTest(content=content):
                     shim.write_bytes(content)

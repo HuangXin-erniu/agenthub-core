@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from contextlib import closing
+from unittest import mock
 
 from support import ROOT, HubFixture, git
 
@@ -104,6 +105,51 @@ class WorkTests(HubFixture):
         self.assertEqual(claim["skipped"], [{"task_id": b, "reason": "planning.owned"}])
         self.assertEqual(claim["task"]["id"], c)
         self.assertFalse(self.worktree(b).exists())
+
+    def test_capacity_wait_preserves_the_planning_windows_new_scope(self):
+        self.prepare()
+        self.configure(max_active_tasks_per_executor=1)
+        task = self.brief("Plan the second change")
+        plan = self.call(*self.start_args("planner"), task)
+        first = self.brief("Use the only slot", "first.txt")
+        active = self.call(*self.start_args("first"), first)
+
+        def free_slot(_seconds):
+            self.assertFalse(self.worktree(task).exists())
+            self.call("--device", "authority", "--agent", "worker_a", "release",
+                      "--work", active["work"], "--reason", "free the slot")
+
+        with mock.patch("agenthub.work.time.sleep", side_effect=free_slot) as sleep:
+            result = self.call(*self.start_args("planner"), "--work", plan["work"],
+                               "--path", "second.txt", "--wait", "30")
+        sleep.assert_called_once()
+        self.assertEqual(result["status"], "working")
+        self.assertEqual(result["work"], plan["work"])
+        self.assertEqual(result["task"]["paths"], ["second.txt"])
+
+    def test_ready_queries_respect_the_planning_session_and_device(self):
+        self.prepare()
+        first = self.brief("Use the shared file", "first.txt")
+        draft = self.brief("Inspect the shared file")
+        active = self.call(*self.start_args("first"), first)
+        plan = self.call(*self.start_args("planner"), draft)
+        waiting = self.call(*self.start_args("planner"), "--work", plan["work"], "--path", "first.txt")
+        self.assertEqual(waiting["status"], "waiting")
+        self.call(*self.start_args("first"), "--work", active["work"], "--path", "moved.txt")
+        other = self.brief("Independent change", "other.txt")
+
+        for device, session in (("authority", "other"), ("client_primary", "planner")):
+            with self.subTest(device=device, session=session):
+                prefix = ("--device", device, "--session", session)
+                available = self.call(*prefix, "next", "worker_a", "--available")
+                context = self.call(*prefix, "context", "worker_a")
+                self.assertEqual(available["task"]["id"], other)
+                self.assertEqual(context["focus"]["id"], other)
+                self.assertEqual(available["excluded"][0]["reason"], "planning.owned")
+                self.assertEqual(context["excluded"], available["excluded"])
+        owned = self.call("--device", "authority", "--session", "planner", "next", "worker_a", "--available")
+        self.assertEqual(owned["task"]["id"], draft)
+        self.assertEqual(self.call(*self.start_args("planner"))["work"], plan["work"])
 
     def test_parallel_without_the_former_32_window_ceiling(self):
         self.prepare(unlimited=True)
