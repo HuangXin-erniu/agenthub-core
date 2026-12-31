@@ -177,6 +177,12 @@ def _start_once(
                 _bind(conn, current["task_id"], handle, None, None)
             return _working(conn, current, handle, resumed=True)
 
+        # A proposal belongs to the verified draft even if there is no free slot.
+        # Later polls resume by handle without repeating --path.
+        if scope is not None:
+            assert current is not None and work_id is not None
+            _set_scope(conn, current["task_id"], scope, agent, device)
+
         active = len(contracts.active_task_ids(conn, agent))
         limit = task_limit(config, agent)
         result: dict[str, Any] = {
@@ -218,9 +224,6 @@ def _start_once(
                 result["blocked"].append({"task_id": task, "reason": code, "dependencies": items})
                 continue
             handle = dispatch["work_id"] if owns_plan and dispatch is not None else _new_id()
-            if scope is not None:
-                assert owns_plan
-                _set_scope(conn, task, scope, agent, device)
             requested = scheduling.paths_for_task(conn, row, at=at)
             if requested is None:
                 _bind(conn, task, handle, session, device)

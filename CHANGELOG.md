@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.6.3 — 2026-12-31
+
+### Fixed
+
+- Keep the paths proposed with `start --work ID --path PATH` when the executor is at capacity. A waiting window can start with the same handle and scope once a slot opens.
+- Skip another window's live planning draft in `next` and `context`, even after a path conflict clears. The owning session and device can still resume the draft.
+- Audit the selected checkout even if another AgentHub runtime was already imported. Report an incomplete entrypoint as a structured finding and reject impossible calendar dates in release headings.
+
+### Upgrade notes
+
+Upgrade the installed wheel and verify that `agenthub --version` reports `AgentHub 2.6.3`. Configuration Schema 1 and database Schema 7 are unchanged. No migration is required.
+
 ## 2.6.2 — 2026-12-22
 
 ### Fixed

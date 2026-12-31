@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 import sys
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,8 +57,14 @@ def changelog_findings(root: Path, version: str) -> list[str]:
         changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return ["version:CHANGELOG.md"]
-    heading = rf"^## {re.escape(version)} — [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[ \t]*$"
-    return [] if re.search(heading, changelog, re.MULTILINE) else ["version:CHANGELOG.md"]
+    heading = rf"^## {re.escape(version)} — ([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})[ \t]*$"
+    for match in re.finditer(heading, changelog, re.MULTILINE):
+        try:
+            date.fromisoformat(match.group(1))
+        except ValueError:
+            continue
+        return []
+    return ["version:CHANGELOG.md"]
 
 
 def _core_python_surfaces(root: Path) -> list[str]:
@@ -72,8 +79,25 @@ def _core_python_surfaces(root: Path) -> list[str]:
     return surfaces
 
 
+def _runtime_modules() -> list[str]:
+    return [name for name in sys.modules.copy()
+            if name in {"agenthub", "agenthub_structural_audit"} or name.startswith("agenthub.")]
+
+
 def audit(root: Path = ROOT) -> dict:
-    root = root.resolve()
+    """Use the selected checkout's runtime and restore the caller's imports."""
+    previous_path = sys.path.copy()
+    previous_modules = {name: sys.modules.pop(name) for name in _runtime_modules()}
+    try:
+        return _audit(root.resolve())
+    finally:
+        sys.path[:] = previous_path
+        for name in _runtime_modules():
+            del sys.modules[name]
+        sys.modules.update(previous_modules)
+
+
+def _audit(root: Path) -> dict:
     findings: list[str] = []
     core_surfaces = _core_python_surfaces(root)
     script_files = [
@@ -92,21 +116,21 @@ def audit(root: Path = ROOT) -> dict:
         return {"ok": False, "projects": 0, "findings": findings}
 
     src_dir = root / "src"
-    added_sys_path = False
-    if src_dir.is_dir() and str(src_dir) not in sys.path:
-        sys.path.insert(0, str(src_dir))
-        added_sys_path = True
+    sys.path.insert(0, str(src_dir))
     try:
+        if not (src_dir / "agenthub" / "__init__.py").is_file():
+            raise ImportError("missing runtime package")
         spec = importlib.util.spec_from_file_location("agenthub_structural_audit", root / "agent_hub.py")
         assert spec is not None and spec.loader is not None
         hub = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = hub
         spec.loader.exec_module(hub)
+        if not isinstance(hub.VERSION, str) or not hub.VERSION:
+            raise ImportError("invalid runtime version")
+        if not all(hasattr(hub, name) for name in ("HubError", "validate_execution_config", "load_config", "PERMISSIONS")):
+            raise ImportError("incomplete runtime")
     except Exception:
         return {"ok": False, "projects": 0, "findings": ["runtime:import:agent_hub.py"]}
-    finally:
-        if added_sys_path and str(src_dir) in sys.path:
-            sys.path.remove(str(src_dir))
 
     findings.extend(changelog_findings(root, hub.VERSION))
 
